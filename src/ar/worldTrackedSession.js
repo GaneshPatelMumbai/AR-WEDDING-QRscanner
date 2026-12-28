@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 
-// XR image/hit-test poses use an XZ surface plane (+Y surface normal). The book uses XY (+Z surface normal).
+// XR image/hit-test poses use an XZ horizontal plane (+Y normal). The book uses XY (+Z normal).
 const planeToBook = new THREE.Matrix4().makeRotationX(-Math.PI / 2);
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
 
@@ -169,46 +169,33 @@ export async function startWorldTrackedSession(app, target) {
 }
 
 /**
- * Build an upright surface-aligned Matrix4 at `hitPos` that preserves the real 3D slope normal
- * (`rawSurfaceNormal` from ARCore's plane/point hit pose, clamped up to ~65° tilt so flat,
- * sloped, and cracked surfaces all sit 100% flush!) while orienting yaw toward `viewerPos`.
+ * Build a strictly level horizontal XZ-plane Matrix4 (`WORLD_UP = (0, 1, 0)`) at `hitPos`
+ * facing `viewerPos` so the wedding book always sits 100% flat and upright.
  */
-export function buildSlopeAlignedFacingMatrix(
-  hitPos,
-  viewerPos,
-  rawSurfaceNormal = WORLD_UP,
-  outMat = new THREE.Matrix4()
-) {
-  const normal = rawSurfaceNormal.clone().normalize();
-  if (normal.y < 0) normal.negate();
-  // Clamp extreme vertical wall normals (>65 deg from UP) so the book never spawns upside-down
-  if (normal.y < 0.42) {
-    const hLen = Math.hypot(normal.x, normal.z) || 1;
-    const maxH = Math.sqrt(1 - 0.42 * 0.42);
-    normal.set((normal.x / hLen) * maxH, 0.42, (normal.z / hLen) * maxH).normalize();
+export function buildFlatFacingMatrix(hitPos, viewerPos, outMat = new THREE.Matrix4()) {
+  const toViewerXZ = new THREE.Vector3(
+    viewerPos.x - hitPos.x,
+    0,
+    viewerPos.z - hitPos.z
+  );
+  if (toViewerXZ.lengthSq() < 1e-6) {
+    toViewerXZ.set(0, 0, 1);
+  } else {
+    toViewerXZ.normalize();
   }
-
-  // Project viewer vector onto the sloped surface's tangent plane
-  const toViewer = new THREE.Vector3().subVectors(viewerPos, hitPos);
-  toViewer.addScaledVector(normal, -toViewer.dot(normal));
-  if (toViewer.lengthSq() < 1e-6) {
-    toViewer.set(0, 0, 1).addScaledVector(normal, -normal.z);
-  }
-  toViewer.normalize();
-
-  const right = new THREE.Vector3().crossVectors(normal, toViewer).normalize();
-  const forward = new THREE.Vector3().crossVectors(right, normal).normalize();
-  outMat.makeBasis(right, normal, forward);
+  const rightXZ = new THREE.Vector3().crossVectors(WORLD_UP, toViewerXZ).normalize();
+  const orthoForward = new THREE.Vector3().crossVectors(rightXZ, WORLD_UP).normalize();
+  outMat.makeBasis(rightXZ, WORLD_UP, orthoForward);
   outMat.setPosition(hitPos);
   return outMat;
 }
 
 /**
- * Native ARCore / WebXR 6DoF Multi-Surface Hit-Test + In-Frame Hardware XRAnchor Session.
- * - Requests BOTH `'plane'` AND `'point'` hit-test entities (plus 5-ray perimeter fan) so
- *   transparent glass sheets, cracked stone, and sloped surfaces lock in < 0.3s!
- * - Includes an automatic 6DoF Glass-Sheet Ray-Plane synthesis fallback when looking through
- *   crystal-clear glass with steady camera pose, still anchored via hardware `frame.createAnchor`!
+ * Native ARCore / WebXR 6DoF Strict Horizontal Plane Hit-Test + Hardware XRAnchor Session.
+ * - Strictly detects verified HORIZONTAL FLAT PLANES (`entityTypes: ['plane']`, `normal.y >= 0.94`)
+ * - Requires multi-frame elevation convergence (`< 3mm` Y variance) before locking surface
+ * - Creates hardware `XRAnchor` inside the active `XRFrame` and applies a sub-millimeter deadband
+ *   on minor polygon-recentering noise so the model never moves a fraction of a millimeter when held still!
  */
 export async function startNativeHitTestSession(app) {
   const overlayRoot =
@@ -228,7 +215,6 @@ export async function startNativeHitTestSession(app) {
 
   let viewerSpace = null;
   let hitTestSource = null;
-  const perimeterHitSources = [];
   let lightProbe = null;
   let anchor = null;
   let pendingAnchor = false;
@@ -236,33 +222,33 @@ export async function startNativeHitTestSession(app) {
   let placed = false;
   let ended = false;
   let lastTime = null;
-  let hasLiveSurfaceHit = false;
-  let glassSteadySec = 0;
-  let lastValidSurfaceY = null;
+  let hasVerifiedFlatPlane = false;
+  let stablePlaneFrames = 0;
+  let emaPlaneY = null;
   let generation = 0;
 
   const placement = new THREE.Matrix4();
+  const candidatePlacement = new THREE.Matrix4();
   const anchorPoseMat = new THREE.Matrix4();
   const anchorLocalOffset = new THREE.Matrix4();
   const hitMatrix = new THREE.Matrix4();
   const facingPlaneMat = new THREE.Matrix4();
   const hitPos = new THREE.Vector3();
-  const rawNormal = new THREE.Vector3();
-  const anchorWorldPos = new THREE.Vector3();
-  const anchorWorldQuat = new THREE.Quaternion();
-  const anchorWorldScale = new THREE.Vector3();
+  const hitNormal = new THREE.Vector3();
+  const lockedPos = new THREE.Vector3();
+  const lockedQuat = new THREE.Quaternion();
+  const candPos = new THREE.Vector3();
+  const candQuat = new THREE.Quaternion();
+  const tmpScale = new THREE.Vector3();
   const reticleQuat = new THREE.Quaternion();
   const viewerPos = new THREE.Vector3();
-  const viewerQuat = new THREE.Quaternion();
-  const prevViewerQuat = new THREE.Quaternion();
-  const viewerFwd = new THREE.Vector3();
   const rotMinus90X = new THREE.Quaternion().setFromAxisAngle(
     new THREE.Vector3(1, 0, 0),
     -Math.PI / 2
   );
 
   const requestAnchorLock = () => {
-    if (placed || !hasLiveSurfaceHit || !app.assetsReady) return false;
+    if (placed || !hasVerifiedFlatPlane || !app.assetsReady) return false;
     wantsLockOnNextHit = true;
     return true;
   };
@@ -274,8 +260,9 @@ export async function startNativeHitTestSession(app) {
     pendingAnchor = false;
     wantsLockOnNextHit = false;
     placed = false;
-    hasLiveSurfaceHit = false;
-    glassSteadySec = 0;
+    hasVerifiedFlatPlane = false;
+    stablePlaneFrames = 0;
+    emaPlaneY = null;
     anchorLocalOffset.identity();
     root.visible = false;
     scene.setSurfaceReticle({ visible: false });
@@ -317,8 +304,6 @@ export async function startNativeHitTestSession(app) {
         btn.removeEventListener?.('beforexrselect', suppressButtonSelect);
       }
       hitTestSource?.cancel?.();
-      for (const s of perimeterHitSources) s?.cancel?.();
-      perimeterHitSources.length = 0;
       anchor?.delete?.();
       renderer.setAnimationLoop(null);
       renderer.xr.enabled = false;
@@ -345,37 +330,14 @@ export async function startNativeHitTestSession(app) {
     await renderer.xr.setSession(session);
 
     viewerSpace = await session.requestReferenceSpace('viewer');
-    // Request BOTH 'plane' AND 'point' entities so sloped ramps, cracked stone & glass rims lock immediately!
+    // Strictly 'plane' entities ONLY — never unverified point-cloud clutter!
     try {
       hitTestSource = await session.requestHitTestSource({
         space: viewerSpace,
-        entityTypes: ['plane', 'point'],
+        entityTypes: ['plane'],
       });
     } catch {
       hitTestSource = await session.requestHitTestSource({ space: viewerSpace });
-    }
-
-    // Add 4 slight off-axis perimeter rays (+/-6 deg) to catch glass rims/coasters/cracks when center looks through clear glass
-    if (typeof XRRay === 'function') {
-      const rayDirs = [
-        { x: 0, y: 0.10, z: -1 },
-        { x: 0, y: -0.10, z: -1 },
-        { x: -0.10, y: 0, z: -1 },
-        { x: 0.10, y: 0, z: -1 },
-      ];
-      for (const d of rayDirs) {
-        try {
-          const src = await session.requestHitTestSource({
-            space: viewerSpace,
-            entityTypes: ['plane', 'point'],
-            offsetRay: new XRRay({ x: 0, y: 0, z: 0 }, d),
-          });
-          if (src) perimeterHitSources.push(src);
-        } catch {
-          // Browser doesn't support offsetRay/entityTypes; center hitTestSource + glass fallback handles it
-          break;
-        }
-      }
     }
 
     if (typeof session.requestLightProbe === 'function') {
@@ -402,12 +364,7 @@ export async function startNativeHitTestSession(app) {
       if (!viewer) return;
 
       const vp = viewer.transform?.position;
-      const vq = viewer.transform?.orientation;
       if (vp) viewerPos.set(vp.x ?? 0, vp.y ?? 0, vp.z ?? 0);
-      if (vq) viewerQuat.set(vq.x ?? 0, vq.y ?? 0, vq.z ?? 0, vq.w ?? 1).normalize();
-      const angDelta = viewerQuat.angleTo(prevViewerQuat);
-      prevViewerQuat.copy(viewerQuat);
-      viewerFwd.set(0, 0, -1).applyQuaternion(viewerQuat).normalize();
 
       if (lightProbe && typeof frame.getLightEstimate === 'function') {
         const est = frame.getLightEstimate(lightProbe);
@@ -424,76 +381,49 @@ export async function startNativeHitTestSession(app) {
       }
 
       if (!placed) {
-        const centerHits = hitTestSource ? frame.getHitTestResults(hitTestSource) : [];
-        let chosenHit = centerHits.length > 0 ? centerHits[0] : null;
-        let chosenPose = chosenHit ? chosenHit.getPose(refSpace) : null;
+        const hits = hitTestSource ? frame.getHitTestResults(hitTestSource) : [];
+        let flatHit = null;
+        let flatPose = null;
 
-        // Gather perimeter hits to (a) catch glass rims when center looks through clear glass, and
-        // (b) triangulate exact 3D slope normal across cracked/sloped surfaces!
-        const samplePoints = [];
-        if (chosenPose) {
-          hitMatrix.fromArray(chosenPose.transform.matrix);
-          samplePoints.push(new THREE.Vector3().setFromMatrixPosition(hitMatrix));
-        }
-        for (const pSrc of perimeterHitSources) {
-          const pHits = frame.getHitTestResults(pSrc);
-          if (pHits.length > 0) {
-            const pPose = pHits[0].getPose(refSpace);
-            if (pPose) {
-              const m = new THREE.Matrix4().fromArray(pPose.transform.matrix);
-              const pt = new THREE.Vector3().setFromMatrixPosition(m);
-              samplePoints.push(pt);
-              if (!chosenPose) {
-                chosenHit = pHits[0];
-                chosenPose = pPose;
-              }
-            }
+        // Filter strictly for horizontal flat planes (surface normal +Y >= 0.94, i.e. within ~19 deg of level)
+        for (const h of hits) {
+          const p = h.getPose(refSpace);
+          if (!p) continue;
+          hitMatrix.fromArray(p.transform.matrix);
+          hitNormal.set(hitMatrix.elements[4], hitMatrix.elements[5], hitMatrix.elements[6]).normalize();
+          if (hitNormal.y >= 0.94) {
+            flatHit = h;
+            flatPose = p;
+            break;
           }
         }
 
-        if (chosenPose) {
-          glassSteadySec = 0;
-          hasLiveSurfaceHit = true;
-          hitMatrix.fromArray(chosenPose.transform.matrix);
+        if (flatHit && flatPose) {
+          hitMatrix.fromArray(flatPose.transform.matrix);
           hitPos.setFromMatrixPosition(hitMatrix);
-
-          // If center missed on transparent glass but perimeter caught the glass plane, project center ray onto that plane!
-          if (centerHits.length === 0 && Math.abs(viewerFwd.y) > 0.12) {
-            const tRay = (hitPos.y - viewerPos.y) / viewerFwd.y;
-            if (tRay > 0.18 && tRay < 1.8) {
-              hitPos.copy(viewerPos).addScaledVector(viewerFwd, tRay);
-            }
-          }
-          lastValidSurfaceY = hitPos.y;
-
-          // Extract true 3D surface normal from ARCore's hit pose (+Y column) or multi-ray cross product on slopes!
-          rawNormal.set(
-            hitMatrix.elements[4],
-            hitMatrix.elements[5],
-            hitMatrix.elements[6]
-          );
-          if (rawNormal.lengthSq() < 1e-5) rawNormal.copy(WORLD_UP);
-          else rawNormal.normalize();
-
-          if (samplePoints.length >= 3) {
-            const v1 = new THREE.Vector3().subVectors(samplePoints[1], samplePoints[0]);
-            const v2 = new THREE.Vector3().subVectors(samplePoints[2], samplePoints[0]);
-            const triNorm = new THREE.Vector3().crossVectors(v1, v2);
-            if (triNorm.lengthSq() > 1e-6) {
-              triNorm.normalize();
-              if (triNorm.y < 0) triNorm.negate();
-              if (triNorm.y >= 0.38) {
-                rawNormal.lerp(triNorm, 0.5).normalize();
-              }
-            }
-          }
-
-          buildSlopeAlignedFacingMatrix(hitPos, viewerPos, rawNormal, facingPlaneMat);
-          facingPlaneMat.decompose(anchorWorldPos, anchorWorldQuat, anchorWorldScale);
-          reticleQuat.copy(anchorWorldQuat).multiply(rotMinus90X).normalize();
           const hitDistance = viewerPos.distanceTo(hitPos);
 
-          if (wantsLockOnNextHit && app.assetsReady) {
+          // Verify elevation convergence (< 4mm Y jump between consecutive frames) so depth is 100% locked
+          if (emaPlaneY === null) {
+            emaPlaneY = hitPos.y;
+            stablePlaneFrames = 1;
+          } else if (Math.abs(hitPos.y - emaPlaneY) < 0.004) {
+            emaPlaneY = emaPlaneY * 0.8 + hitPos.y * 0.2;
+            stablePlaneFrames = Math.min(12, stablePlaneFrames + 1);
+          } else {
+            emaPlaneY = hitPos.y;
+            stablePlaneFrames = Math.max(1, stablePlaneFrames - 2);
+          }
+
+          hitPos.y = emaPlaneY;
+          const confidence = Math.min(1.0, stablePlaneFrames / 4);
+          hasVerifiedFlatPlane = stablePlaneFrames >= 4;
+
+          buildFlatFacingMatrix(hitPos, viewerPos, facingPlaneMat);
+          facingPlaneMat.decompose(lockedPos, lockedQuat, tmpScale);
+          reticleQuat.copy(lockedQuat).multiply(rotMinus90X).normalize();
+
+          if (hasVerifiedFlatPlane && wantsLockOnNextHit && app.assetsReady) {
             wantsLockOnNextHit = false;
             placed = true;
             placement.copy(facingPlaneMat);
@@ -512,27 +442,22 @@ export async function startNativeHitTestSession(app) {
                 else anchor = a;
               };
 
-              if (chosenHit && typeof chosenHit.createAnchor === 'function' && centerHits.length > 0) {
-                chosenHit
+              if (typeof flatHit.createAnchor === 'function') {
+                flatHit
                   .createAnchor()
                   .then(attachAnchor)
                   .catch(() => {
                     if (typeof frame.createAnchor === 'function') {
-                      return frame.createAnchor(chosenPose.transform, refSpace).then(attachAnchor);
+                      return frame.createAnchor(flatPose.transform, refSpace).then(attachAnchor);
                     }
                   })
                   .catch(() => {})
                   .finally(() => {
                     pendingAnchor = false;
                   });
-              } else if (typeof frame.createAnchor === 'function' && typeof XRRigidTransform === 'function') {
-                anchorLocalOffset.identity();
-                const xf = new XRRigidTransform(
-                  { x: anchorWorldPos.x, y: anchorWorldPos.y, z: anchorWorldPos.z, w: 1 },
-                  { x: anchorWorldQuat.x, y: anchorWorldQuat.y, z: anchorWorldQuat.z, w: anchorWorldQuat.w }
-                );
+              } else if (typeof frame.createAnchor === 'function') {
                 frame
-                  .createAnchor(xf, refSpace)
+                  .createAnchor(flatPose.transform, refSpace)
                   .then(attachAnchor)
                   .catch(() => {})
                   .finally(() => {
@@ -547,89 +472,25 @@ export async function startNativeHitTestSession(app) {
               visible: true,
               position: hitPos,
               quaternion: reticleQuat,
-              ready: true,
-              confidence: 1.0,
+              ready: hasVerifiedFlatPlane,
+              confidence,
             });
-            app.stateMachine.setSurfaceLocked(true);
+            app.stateMachine.setSurfaceLocked(hasVerifiedFlatPlane);
             app._updateSurfaceHud?.({
-              ready: true,
-              confidence: 1.0,
-              reason: 'ready',
+              ready: hasVerifiedFlatPlane,
+              confidence,
+              reason: hasVerifiedFlatPlane ? 'ready' : 'scanning',
               hitDistance,
             });
           }
-        } else if (!viewer.emulatedPosition && -viewerFwd.y >= 0.08 && angDelta / Math.max(dt, 0.008) < 0.75) {
-          // Pure Crystal-Clear Glass Fallback: ARCore has full 6DoF room tracking (`!viewer.emulatedPosition`),
-          // user is aiming steadily at a transparent glass sheet that rays pass through -> synthesize glass plane
-          // and lock it with a real hardware `frame.createAnchor` in ARCore's 6DoF room coordinate space!
-          glassSteadySec += dt;
-          const glassConf = Math.min(1.0, glassSteadySec / 0.65);
-          const downDot = Math.max(0.18, -viewerFwd.y);
-          const glassDist =
-            lastValidSurfaceY !== null
-              ? THREE.MathUtils.clamp((viewerPos.y - lastValidSurfaceY) / downDot, 0.25, 1.15)
-              : THREE.MathUtils.clamp(0.42 / Math.max(0.35, downDot), 0.30, 0.85);
-
-          hitPos.copy(viewerPos).addScaledVector(viewerFwd, glassDist);
-          buildSlopeAlignedFacingMatrix(hitPos, viewerPos, WORLD_UP, facingPlaneMat);
-          facingPlaneMat.decompose(anchorWorldPos, anchorWorldQuat, anchorWorldScale);
-          reticleQuat.copy(anchorWorldQuat).multiply(rotMinus90X).normalize();
-
-          const glassReady = glassConf >= 0.96;
-          hasLiveSurfaceHit = glassReady;
-
-          if (glassReady && wantsLockOnNextHit && app.assetsReady) {
-            wantsLockOnNextHit = false;
-            placed = true;
-            placement.copy(facingPlaneMat);
-            anchorLocalOffset.identity();
-
-            scene.setSurfaceReticle({ visible: false });
-            app.audio?.unlock?.();
-            app.stateMachine.confirmSurfacePlacement();
-
-            if (!pendingAnchor && typeof frame.createAnchor === 'function' && typeof XRRigidTransform === 'function') {
-              pendingAnchor = true;
-              const version = generation;
-              const xf = new XRRigidTransform(
-                { x: anchorWorldPos.x, y: anchorWorldPos.y, z: anchorWorldPos.z, w: 1 },
-                { x: anchorWorldQuat.x, y: anchorWorldQuat.y, z: anchorWorldQuat.z, w: anchorWorldQuat.w }
-              );
-              frame
-                .createAnchor(xf, refSpace)
-                .then((a) => {
-                  if (ended || generation !== version) a?.delete?.();
-                  else anchor = a;
-                })
-                .catch(() => {})
-                .finally(() => {
-                  pendingAnchor = false;
-                });
-            }
-          } else {
-            scene.setSurfaceReticle({
-              visible: true,
-              position: hitPos,
-              quaternion: reticleQuat,
-              ready: glassReady,
-              confidence: glassConf,
-            });
-            app.stateMachine.setSurfaceLocked(glassReady);
-            app._updateSurfaceHud?.({
-              ready: glassReady,
-              confidence: glassConf,
-              reason: glassReady ? 'ready' : 'scanning',
-              hitDistance: glassDist,
-            });
-          }
         } else {
-          glassSteadySec = Math.max(0, glassSteadySec - dt * 0.8);
-          hasLiveSurfaceHit = false;
+          hasVerifiedFlatPlane = false;
+          stablePlaneFrames = Math.max(0, stablePlaneFrames - 1);
           app.stateMachine.setSurfaceLocked(false);
           app._updateSurfaceHud?.({
             ready: false,
-            confidence: Math.max(0.25, glassSteadySec),
-            reason: 'scanning',
+            confidence: stablePlaneFrames / 4,
+            reason: hits.length > 0 ? 'uneven' : 'scanning',
           });
         }
       }
@@ -640,13 +501,32 @@ export async function startNativeHitTestSession(app) {
         const anchorPose = anchorTracked ? frame.getPose(anchor.anchorSpace, refSpace) : null;
         if (anchorPose && !anchorPose.emulatedPosition) {
           anchorPoseMat.fromArray(anchorPose.transform.matrix);
-          placement.copy(anchorPoseMat).multiply(anchorLocalOffset);
+          candidatePlacement.copy(anchorPoseMat).multiply(anchorLocalOffset);
+
+          placement.decompose(lockedPos, lockedQuat, tmpScale);
+          candidatePlacement.decompose(candPos, candQuat, tmpScale);
+
+          // Deadband out < 1.5mm ARCore polygon-boundary micro-chatter when still, while accepting
+          // real loop-closure drift corrections (> 1.5mm) so shaking/walking stays 100% locked!
+          const driftDist = lockedPos.distanceTo(candPos);
+          const driftAng = lockedQuat.angleTo(candQuat);
+          if (driftDist > 0.0015 || driftAng > 0.004) {
+            lockedPos.lerp(candPos, driftDist > 0.015 ? 0.65 : 0.25);
+            lockedQuat.slerp(candQuat, driftAng > 0.02 ? 0.65 : 0.25).normalize();
+            // Enforce strictly level horizontal up-axis so plane re-meshing never tilts the card
+            buildFlatFacingMatrix(
+              lockedPos,
+              new THREE.Vector3(0, 0, 1).applyQuaternion(lockedQuat).add(lockedPos),
+              placement
+            );
+          }
         }
+
         root.matrix.copy(placement).multiply(planeToBook);
         root.matrixWorldNeedsUpdate = true;
 
-        root.matrix.decompose(anchorWorldPos, anchorWorldQuat, anchorWorldScale);
-        scene.syncLightToAnchor?.(anchorWorldPos, anchorWorldQuat);
+        root.matrix.decompose(lockedPos, lockedQuat, tmpScale);
+        scene.syncLightToAnchor?.(lockedPos, lockedQuat);
       }
 
       const snap = app.stateMachine.update(

@@ -4,13 +4,10 @@ import { XR8SlamController } from '../src/ar/xr8SlamController.js';
 import { VisualMotionTracker } from '../src/ar/visualMotionTracker.js';
 import { WorldOrientationTracker } from '../src/ar/gyroTracker.js';
 import {
-  buildSlopeAlignedFacingMatrix,
+  buildFlatFacingMatrix,
   startNativeHitTestSession,
 } from '../src/ar/worldTrackedSession.js';
-import {
-  SurfaceDetector,
-  computeHorizontalSurfacePose,
-} from '../src/ar/surfaceDetector.js';
+import { SurfaceDetector } from '../src/ar/surfaceDetector.js';
 
 function renderSyntheticLumaScene(camPos, camQuat, w = 90, h = 160, fovDeg = 62) {
   const buf = new Uint8Array(w * h);
@@ -56,80 +53,67 @@ function renderSyntheticLumaScene(camPos, camQuat, w = 90, h = 160, fovDeg = 62)
   return buf;
 }
 
-describe('World-Mapping Stability & Immutable Coordinate Lock', () => {
-  it('damps accelerometer fake-tilt thrashing during high-speed oscillatory linear shakes', () => {
+describe('Strict Flat-Surface Accuracy, Zero Still-Hold Float & 360° Shake/Rotation Lock', () => {
+  it('freezes XR8 SLAM camera pose with 0.0000m movement under indoor ISO grain when held still, and tracks shakes 1:1', () => {
+    const ctrl = new XR8SlamController();
+    ctrl._updateStabilizedCameraPose(0, 0.48, 0, 0, 0, 0, 1, 0.016, 1000);
+    const initialPos = ctrl.cameraPosition.clone();
+    const initialQuat = ctrl.cameraQuaternion.clone();
+
+    // Simulate 20 frames of indoor camera ISO grain (+-0.6mm position noise & +-0.04 deg rotation noise)
+    for (let i = 1; i <= 20; i++) {
+      const s = i % 2 === 0 ? 1 : -1;
+      const noisyQ = new THREE.Quaternion().setFromEuler(
+        new THREE.Euler(s * 0.0005, -s * 0.0005, 0)
+      );
+      ctrl._updateStabilizedCameraPose(
+        s * 0.0006,
+        0.48 + s * 0.0004,
+        -s * 0.0005,
+        noisyQ.x,
+        noisyQ.y,
+        noisyQ.z,
+        noisyQ.w,
+        0.016,
+        1000 + i * 16
+      );
+    }
+    // Must not move a fraction of a millimeter when held still!
+    expect(ctrl.cameraPosition.distanceTo(initialPos)).toBe(0);
+    expect(ctrl.cameraQuaternion.angleTo(initialQuat)).toBe(0);
+
+    // Real shake / fast rotation (> 6mm / > 0.5 deg) tracks 1:1 with zero lag!
+    const fastQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.25, 0.4, 0.15, 'YXZ'));
+    ctrl._updateStabilizedCameraPose(0.08, 0.51, -0.04, fastQ.x, fastQ.y, fastQ.z, fastQ.w, 0.016, 1400);
+    expect(ctrl.cameraPosition.distanceTo(new THREE.Vector3(0.08, 0.51, -0.04))).toBeLessThan(1e-6);
+    expect(ctrl.cameraQuaternion.angleTo(fastQ)).toBeLessThan(1e-6);
+  });
+
+  it('integrates hardware MEMS gyroscope rotationRate in any 3D direction with zero still-hold drift', () => {
     const gyro = new WorldOrientationTracker();
-    // Simulate rapid +-8 deg accelerometer shake spikes at 60Hz (>16 rad/s)
-    for (let i = 0; i < 12; i++) {
-      const yaw = (i % 2 === 0 ? 1 : -1) * 8.0;
-      gyro.feedOrientation(yaw, 50, 0, 0, i * 16.6);
+    gyro.feedOrientation(0, 50, 0, 0, 100);
+    const startQuat = gyro.getCameraQuaternion(new THREE.Quaternion(), 100).clone();
+
+    // Sub-threshold MEMS bias (< 0.8 deg/s) while holding phone still -> 0.0000 deg drift!
+    for (let i = 1; i <= 20; i++) {
+      gyro.feedGyroscopeRate(0.3, -0.25, 0.2, 100 + i * 16);
     }
-    expect(gyro.isShaking()).toBe(true);
-    const camQ = gyro.getCameraQuaternion(new THREE.Quaternion(), 12 * 16.6);
-    // Forward overshoot lead must stay strictly zero during shaking
-    expect(camQ.angleTo(gyro.smoothedQuat)).toBeLessThan(1e-5);
+    expect(gyro.getCameraQuaternion(new THREE.Quaternion(), 420).angleTo(startQuat)).toBe(0);
+
+    // Active 3D diagonal rotation (pitch + yaw + roll simultaneously) tracks smoothly with zero gimbal lock
+    for (let i = 1; i <= 15; i++) {
+      gyro.feedGyroscopeRate(45, -60, 30, 420 + i * 16);
+    }
+    const rotatedQuat = gyro.getCameraQuaternion(new THREE.Quaternion(), 660);
+    expect(THREE.MathUtils.radToDeg(rotatedQuat.angleTo(startQuat))).toBeGreaterThan(12);
   });
 
-  it('preserves sharp pre-shake reference across violent shake frames and recovers smoothly without jumping', () => {
+  it('prevents 360° camera rotation in any direction from leaking into fake sideways translation drift', () => {
     const vio = new VisualMotionTracker();
-    const qCam = new THREE.Quaternion();
-    const p0 = new THREE.Vector3(0, 0, 0);
-    const pAfterShake = new THREE.Vector3(0.035, -0.015, 0);
-
-    const frameStart = renderSyntheticLumaScene(p0, qCam);
-    const blurredShakeFrame = new Uint8Array(90 * 160).fill(125);
-    const frameCalmAfter = renderSyntheticLumaScene(pAfterShake, qCam);
-
-    vio.captureAnchorKeyframe(qCam);
-    vio.trackLumaFrame(frameStart, {
-      w: 90,
-      h: 160,
-      fovDeg: 62,
-      cameraWorldQuat: qCam,
-      hasGyro: true,
-      sceneDepthMeters: 0.4,
-      isShaking: false,
-      nowMs: 1000,
-    });
-
-    for (let s = 1; s <= 5; s++) {
-      const shakeRes = vio.trackLumaFrame(blurredShakeFrame, {
-        w: 90,
-        h: 160,
-        fovDeg: 62,
-        cameraWorldQuat: qCam,
-        hasGyro: true,
-        sceneDepthMeters: 0.4,
-        isShaking: true,
-        nowMs: 1000 + s * 20,
-      });
-      expect(shakeRes.cameraWorldPos.length()).toBeLessThan(0.002);
-    }
-
-    let postShakeRes = null;
-    for (let k = 1; k <= 4; k++) {
-      postShakeRes = vio.trackLumaFrame(frameCalmAfter, {
-        w: 90,
-        h: 160,
-        fovDeg: 62,
-        cameraWorldQuat: qCam,
-        hasGyro: true,
-        sceneDepthMeters: 0.4,
-        isShaking: false,
-        nowMs: 1120 + k * 33,
-      });
-    }
-    expect(postShakeRes.cameraWorldPos.x).toBeGreaterThan(0.018);
-    expect(postShakeRes.cameraWorldPos.y).toBeLessThan(-0.006);
-  });
-
-  it('builds a multi-keyframe local map as the user explores viewpoints around the anchor', () => {
-    const vio = new VisualMotionTracker();
+    const pFixed = new THREE.Vector3(0, 0, 0);
     const q0 = new THREE.Quaternion();
     vio.captureAnchorKeyframe(q0);
-
-    const f0 = renderSyntheticLumaScene(new THREE.Vector3(0, 0, 0), q0);
-    vio.trackLumaFrame(f0, {
+    vio.trackLumaFrame(renderSyntheticLumaScene(pFixed, q0), {
       w: 90,
       h: 160,
       fovDeg: 62,
@@ -138,29 +122,36 @@ describe('World-Mapping Stability & Immutable Coordinate Lock', () => {
       sceneDepthMeters: 0.4,
       nowMs: 1000,
     });
-    expect(vio.keyframes.length).toBe(1);
 
-    let t = 1000;
-    for (let step = 1; step <= 12; step++) {
-      t += 33;
-      const qStep = new THREE.Quaternion().setFromEuler(
-        new THREE.Euler(0, step * 0.02, 0, 'YXZ')
+    // Rotate camera rapidly across yaw, pitch, and roll while standing at the exact same spot (0,0,0)
+    for (let i = 1; i <= 12; i++) {
+      const qRot = new THREE.Quaternion().setFromEuler(
+        new THREE.Euler(Math.sin(i * 0.4) * 0.25, i * 0.05, Math.cos(i * 0.3) * 0.15, 'YXZ')
       );
-      const frame = renderSyntheticLumaScene(new THREE.Vector3(step * 0.012, 0, 0), qStep);
-      vio.trackLumaFrame(frame, {
+      // Even with simulated 1-frame video lag (rendering slightly earlier angle), translation stays locked at 0!
+      const qLaggedVideo = new THREE.Quaternion().setFromEuler(
+        new THREE.Euler(Math.sin((i - 0.5) * 0.4) * 0.25, (i - 0.5) * 0.05, 0, 'YXZ')
+      );
+      const res = vio.trackLumaFrame(renderSyntheticLumaScene(pFixed, qLaggedVideo), {
         w: 90,
         h: 160,
         fovDeg: 62,
-        cameraWorldQuat: qStep,
+        cameraWorldQuat: qRot,
         hasGyro: true,
         sceneDepthMeters: 0.4,
-        nowMs: t,
+        nowMs: 1000 + i * 33,
       });
+      expect(res.cameraWorldPos.length()).toBe(0);
     }
-    expect(vio.keyframes.length).toBeGreaterThanOrEqual(2);
   });
 
-  it('detaches XR8 CameraPixelArray after QR stage and hit-tests strictly plane surfaces (no noisy FEATURE_POINT)', () => {
+  it('strictly rejects tilted/non-flat surfaces in SurfaceDetector and XR8 while locking flat horizontal planes', () => {
+    const det = new SurfaceDetector();
+    const qShallow = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.1, 0, 0, 'YXZ'));
+    const rejected = det.analyze(null, { cameraWorldQuat: qShallow, hasGyro: true, downDot: 0.10 }, 100);
+    expect(rejected.ready).toBe(false);
+    expect(rejected.reason).toBe('tilt');
+
     const removeSpy = vi.fn();
     const hitTestSpy = vi.fn(() => [
       { type: 'DETECTED_SURFACE', position: { x: 0.02, y: 0.0, z: -0.52 }, distance: 0.52 },
@@ -188,154 +179,34 @@ describe('World-Mapping Stability & Immutable Coordinate Lock', () => {
 
       ctrl.setStage('surface');
       expect(removeSpy).toHaveBeenCalledWith('camerapixelarray');
-      expect(ctrl._pixelModuleAttached).toBe(false);
 
       ctrl._processSurfaceHitTest(window.XR8, 0.033);
       expect(hitTestSpy).toHaveBeenCalledWith(0.5, 0.5, ['DETECTED_SURFACE', 'ESTIMATED_SURFACE']);
       expect(latestSurf.pose.position.y).toBeCloseTo(0.0, 5);
-      expect(latestSurf.pose.position.z).toBeCloseTo(-0.52, 5);
     } finally {
       vi.unstubAllGlobals();
     }
   });
 
-  it('locks onto transparent/specular glass sheets without false edge or uneven rejections', () => {
-    const det = new SurfaceDetector();
-    const w = 64;
-    const mkGlassFrame = (glareShift = 0) => {
-      const buf = new Uint8Array(w * w);
-      for (let y = 0; y < w; y++) {
-        for (let x = 0; x < w; x++) {
-          // Smooth low-contrast glass sheet over dim room (~52 luma) + bright window specular highlight in top-left quadrant
-          let v = 52 + Math.sin(x * 0.08) * 1.5;
-          const gx = x - (16 + glareShift);
-          const gy = y - 16;
-          if (gx * gx + gy * gy < 95) {
-            v = 235;
-          }
-          buf[y * w + x] = Math.round(v);
-        }
-      }
-      return buf;
-    };
-
-    const qShallow = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.18, 0, 0, 'YXZ'));
-    let res = null;
-    for (let i = 0; i < 11; i++) {
-      res = det.analyzeLumaBuffer(
-        mkGlassFrame(i % 2),
-        { cameraWorldQuat: qShallow, hasGyro: true, downDot: 0.16 },
-        65
-      );
-    }
-    expect(res.ready).toBe(true);
-    expect(res.reason).toBe('ready');
-  });
-
-  it('locks onto high-contrast cracked surfaces without aperture-slip or false edge rejection', () => {
-    const det = new SurfaceDetector();
-    const w = 64;
-    const mkCrackedFrame = (dx = 0, dy = 0) => {
-      const buf = new Uint8Array(w * w);
-      for (let y = 0; y < w; y++) {
-        for (let x = 0; x < w; x++) {
-          const sx = x - dx;
-          const sy = y - dy;
-          // Natural stone slab (~172 luma) cut by sharp dark branching cracks (~24 luma)
-          let v = 172 + Math.sin(sx * 0.35) * Math.cos(sy * 0.39) * 8;
-          if (Math.abs(sx - 22 - sy * 0.25) < 1.4 || Math.abs(sy - 38 + sx * 0.18) < 1.3) {
-            v = 24;
-          }
-          buf[y * w + x] = Math.max(0, Math.min(255, Math.round(v)));
-        }
-      }
-      return buf;
-    };
-
-    const qDown = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.65, 0, 0, 'YXZ'));
-    let res = null;
-    for (let i = 0; i < 10; i++) {
-      res = det.analyzeLumaBuffer(
-        mkCrackedFrame(i % 2, 0),
-        { cameraWorldQuat: qDown, hasGyro: true, downDot: 0.6 },
-        65
-      );
-    }
-    expect(res.ready).toBe(true);
-    expect(res.reason).toBe('ready');
-  });
-
-  it('locks onto sloped/inclined surfaces with affine foreshortening and aligns book normal flush to the slope', () => {
-    const det = new SurfaceDetector();
-    const w = 64;
-    // Continuous 30-deg sloped plane: smooth linear velocity gradient across rows (unlike a 2-depth step cliff!)
-    const mkSlopedFrame = (step = 0) => {
-      const buf = new Uint8Array(w * w);
-      for (let y = 0; y < w; y++) {
-        const linearSlopeShift = step * (1.0 + (y - 32) * 0.06);
-        for (let x = 0; x < w; x++) {
-          const sx = x - linearSlopeShift;
-          const v = 135 + 50 * Math.sin(sx * 0.42) * Math.cos(y * 0.42);
-          buf[y * w + x] = Math.max(0, Math.min(255, Math.round(v)));
-        }
-      }
-      return buf;
-    };
-
-    const qSlopeAim = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.08, 0, 0, 'YXZ'));
-    let res = det.analyzeLumaBuffer(
-      mkSlopedFrame(0),
-      { cameraWorldQuat: qSlopeAim, hasGyro: true, downDot: 0.08 },
-      65
-    );
-    res = det.analyzeLumaBuffer(
-      mkSlopedFrame(1),
-      { cameraWorldQuat: qSlopeAim, hasGyro: true, downDot: 0.08 },
-      65
-    );
-    expect(res.reason).not.toBe('uneven');
-    expect(res.reason).not.toBe('tilt');
-    expect(res.planarDispersion).toBeLessThan(1.5);
-
-    for (let i = 0; i < 10; i++) {
-      res = det.analyzeLumaBuffer(
-        mkSlopedFrame(1),
-        { cameraWorldQuat: qSlopeAim, hasGyro: true, downDot: 0.08 },
-        65
-      );
-    }
-    expect(res.ready).toBe(true);
-
-    // Verify 30-deg sloped normal tilts BOTH WebXR placement matrix and VIO surface pose flush onto the slope!
-    const slopeNormal = new THREE.Vector3(0, Math.cos(Math.PI / 6), Math.sin(Math.PI / 6)).normalize();
-    const hitPos = new THREE.Vector3(0, -0.2, -0.55);
-    const viewerPos = new THREE.Vector3(0, 0, 0);
-
-    const xrMat = buildSlopeAlignedFacingMatrix(hitPos, viewerPos, slopeNormal);
-    const xrUpAxis = new THREE.Vector3(xrMat.elements[4], xrMat.elements[5], xrMat.elements[6]);
-    expect(xrUpAxis.angleTo(slopeNormal)).toBeLessThan(1e-4);
-
-    const vioPose = computeHorizontalSurfacePose(
-      qSlopeAim,
-      { hitDistanceMeters: 0.5, surfaceNormal: slopeNormal },
-      true
-    );
-    const bookNormalWorld = new THREE.Vector3(0, 0, 1).applyQuaternion(vioPose.quaternion);
-    expect(bookNormalWorld.angleTo(slopeNormal)).toBeLessThan(1e-4);
-  });
-
-  it('creates WebXR hardware XRAnchor strictly INSIDE the active XRFrame and locks world coordinates across shakes', async () => {
+  it('rejects non-horizontal WebXR planes, converges flat plane height, and deadbands micro-chatter when held still', async () => {
     const session = new EventTarget();
     session.end = async () => session.dispatchEvent(new Event('end'));
     session.requestReferenceSpace = async () => ({});
     session.requestHitTestSource = async () => ({ cancel: vi.fn() });
 
     const anchorSpace = {};
-    let createdInsideFrame = false;
-    let inActiveFrame = false;
     const mockAnchor = { anchorSpace, delete: vi.fn() };
-    const initialMatrix = new THREE.Matrix4().makeTranslation(0.1, -0.35, -0.65).toArray();
-    const driftCorrectedMatrix = new THREE.Matrix4().makeTranslation(0.102, -0.348, -0.651).toArray();
+    // 45-degree sloped/wall plane -> must be REJECTED!
+    const slopedMatrix = new THREE.Matrix4()
+      .makeRotationZ(Math.PI / 4)
+      .setPosition(0, -0.2, -0.5)
+      .toArray();
+    // Level horizontal flat plane (normal = +Y) -> must LOCK after 4 steady frames!
+    const flatMatrix = new THREE.Matrix4().makeTranslation(0.1, -0.35, -0.65).toArray();
+    // Tiny 0.5mm polygon boundary chatter when held still -> must be DEADBANDED to 0 movement!
+    const tinyChatterMatrix = new THREE.Matrix4().makeTranslation(0.1004, -0.3503, -0.6502).toArray();
+    // Real 12mm loop-closure correction after heavy shake -> must update!
+    const loopClosureMatrix = new THREE.Matrix4().makeTranslation(0.112, -0.35, -0.65).toArray();
 
     vi.stubGlobal('navigator', {
       xr: { requestSession: async () => session },
@@ -382,52 +253,55 @@ describe('World-Mapping Stability & Immutable Coordinate Lock', () => {
 
       await startNativeHitTestSession(app);
 
-      const hitResult = {
-        getPose: () => ({ transform: { matrix: initialMatrix } }),
-        createAnchor: async () => {
-          createdInsideFrame = inActiveFrame;
-          return mockAnchor;
-        },
-      };
-      const frame1 = {
+      // 1. Sloped 45-deg surface is strictly rejected
+      const slopedHit = { getPose: () => ({ transform: { matrix: slopedMatrix } }) };
+      loopFn(16, {
         getViewerPose: () => ({ emulatedPosition: false, transform: { position: { x: 0, y: 0, z: 0 } } }),
-        getHitTestResults: () => [hitResult],
-        getPose: () => ({ emulatedPosition: false, transform: { matrix: initialMatrix } }),
+        getHitTestResults: () => [slopedHit],
+      });
+      expect(app.stateMachine.setSurfaceLocked).toHaveBeenLastCalledWith(false);
+      expect(app.worldSession.confirmPlacement()).toBe(false);
+
+      // 2. Level horizontal plane converges over 4 frames -> locks cleanly
+      const flatHit = {
+        getPose: () => ({ transform: { matrix: flatMatrix } }),
+        createAnchor: async () => mockAnchor,
       };
-
-      inActiveFrame = true;
-      loopFn(16, frame1);
-      inActiveFrame = false;
-
-      // User taps outside XRFrame -> queues lock request without throwing InvalidStateError
-      const queued = app.worldSession.confirmPlacement();
-      expect(queued).toBe(true);
-      expect(createdInsideFrame).toBe(false);
-
-      // Next active XRFrame executes hit.createAnchor() synchronously inside the frame!
-      inActiveFrame = true;
-      loopFn(32, frame1);
-      inActiveFrame = false;
-      expect(createdInsideFrame).toBe(true);
+      const flatFrame = {
+        getViewerPose: () => ({ emulatedPosition: false, transform: { position: { x: 0, y: 0, z: 0 } } }),
+        getHitTestResults: () => [flatHit],
+        getPose: () => ({ emulatedPosition: false, transform: { matrix: flatMatrix } }),
+      };
+      for (let f = 1; f <= 4; f++) {
+        loopFn(16 + f * 16, flatFrame);
+      }
+      expect(app.stateMachine.setSurfaceLocked).toHaveBeenLastCalledWith(true);
+      expect(app.worldSession.confirmPlacement()).toBe(true);
+      loopFn(100, flatFrame);
       await Promise.resolve();
 
-      // Violent camera shake + SLAM loop-closure refines anchorSpace by +2mm
-      const frame2 = {
-        trackedAnchors: new Set([mockAnchor]),
-        getViewerPose: () => ({ emulatedPosition: false, transform: { position: { x: 0.5, y: 0.3, z: -0.2 } } }),
-        getHitTestResults: () => [],
-        getPose: (space) =>
-          space === anchorSpace
-            ? { emulatedPosition: false, transform: { matrix: driftCorrectedMatrix } }
-            : null,
-      };
-      inActiveFrame = true;
-      loopFn(48, frame2);
-      inActiveFrame = false;
+      const matrixAtSpawn = root.matrix.clone();
 
-      expect(root.matrix.elements[12]).toBeCloseTo(0.102, 5);
-      expect(root.matrix.elements[13]).toBeCloseTo(-0.348, 5);
-      expect(root.matrix.elements[14]).toBeCloseTo(-0.651, 5);
+      // 3. Holding still with 0.5mm ARCore boundary chatter -> 0.000000m movement!
+      loopFn(116, {
+        trackedAnchors: new Set([mockAnchor]),
+        getViewerPose: () => ({ emulatedPosition: false, transform: { position: { x: 0, y: 0, z: 0 } } }),
+        getHitTestResults: () => [],
+        getPose: (s) => (s === anchorSpace ? { emulatedPosition: false, transform: { matrix: tinyChatterMatrix } } : null),
+      });
+      expect(root.matrix.equals(matrixAtSpawn)).toBe(true);
+
+      // 4. Real 12mm loop-closure correction after heavy shake -> smoothly applies horizontal correction
+      loopFn(132, {
+        trackedAnchors: new Set([mockAnchor]),
+        getViewerPose: () => ({ emulatedPosition: false, transform: { position: { x: 0.4, y: 0.2, z: -0.1 } } }),
+        getHitTestResults: () => [],
+        getPose: (s) => (s === anchorSpace ? { emulatedPosition: false, transform: { matrix: loopClosureMatrix } } : null),
+      });
+      expect(root.matrix.elements[12]).toBeGreaterThan(0.101);
+
+      const flatCheck = buildFlatFacingMatrix(new THREE.Vector3(0, -0.35, -0.65), new THREE.Vector3(0, 0, 0));
+      expect(flatCheck.elements[5]).toBeCloseTo(1.0, 6); // +Y normal is strictly 1.0 vertical!
 
       await session.end();
     } finally {

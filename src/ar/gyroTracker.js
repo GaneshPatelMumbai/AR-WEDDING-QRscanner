@@ -36,10 +36,14 @@ export class WorldOrientationTracker {
     this._onMotion = this._onMotion.bind(this);
     this.motionListening = false;
     this.hasLinearAccel = false;
+    this.hasRotationRate = false;
     this.lastMotionMs = 0;
+    this.lastGyroRateMs = 0;
     this._linAccelVec = new THREE.Vector3();
     this._linVelWorld = new THREE.Vector3();
     this._linSpeedMps = 0;
+    this._gyroStepQuat = new THREE.Quaternion();
+    this._gyroAxisTmp = new THREE.Vector3();
   }
 
   /**
@@ -99,10 +103,61 @@ export class WorldOrientationTracker {
   }
 
   _onMotion(event) {
+    const now = performance.now();
+    // Integrate pure MEMS gyroscope angular velocity (deg/s) for gimbal-lock-free, zero-lag 360° rotation
+    // that is 100% immune to accelerometer linear-shake fake tilt spikes!
+    const rr = event?.rotationRate;
+    if (
+      rr &&
+      rr.alpha != null &&
+      rr.beta != null &&
+      rr.gamma != null &&
+      Number.isFinite(rr.alpha) &&
+      Number.isFinite(rr.beta) &&
+      Number.isFinite(rr.gamma)
+    ) {
+      this.feedGyroscopeRate(rr.beta, rr.gamma, rr.alpha, now);
+    }
+
     const acc = event?.acceleration;
     if (!acc || acc.x == null || acc.y == null || acc.z == null) return;
     if (!Number.isFinite(acc.x) || !Number.isFinite(acc.y) || !Number.isFinite(acc.z)) return;
-    this.feedLinearAcceleration(acc.x, acc.y, acc.z, performance.now());
+    this.feedLinearAcceleration(acc.x, acc.y, acc.z, now);
+  }
+
+  /**
+   * Integrates hardware MEMS gyroscope angular rates (wx = beta, wy = gamma, wz = alpha in deg/s)
+   * directly in local camera space (`smoothedQuat *= dq`), with a deadband `< 0.85 deg/s` so the
+   * camera stays 100% motionless when held still and tracks 1:1 in any 3D direction when shaken/rotated!
+   */
+  feedGyroscopeRate(betaDegSec, gammaDegSec, alphaDegSec, nowMs = performance.now()) {
+    if (!this.hasReading) {
+      this.lastGyroRateMs = nowMs;
+      return;
+    }
+    const dtSec =
+      this.lastGyroRateMs > 0
+        ? THREE.MathUtils.clamp((nowMs - this.lastGyroRateMs) * 0.001, 0.002, 0.05)
+        : 0.016;
+    this.lastGyroRateMs = nowMs;
+    this.hasRotationRate = true;
+
+    // Screen-portrait device coordinates -> Three.js camera local axes (+X right, +Y up, -Z forward):
+    // W3C DeviceMotion rotationRate: beta = pitch around +X, gamma = yaw/roll around +Y, alpha = around +Z
+    const wx = THREE.MathUtils.degToRad(betaDegSec);
+    const wy = THREE.MathUtils.degToRad(gammaDegSec);
+    const wz = THREE.MathUtils.degToRad(alphaDegSec);
+    const omega = Math.hypot(wx, wy, wz);
+
+    // Deadband < 0.015 rad/s (~0.85 deg/s) freezes MEMS bias drift so still-hold doesn't move a millimeter!
+    if (omega < 0.015 || omega > 35.0) {
+      return;
+    }
+
+    const angle = omega * dtSec;
+    this._gyroAxisTmp.set(wx / omega, wy / omega, wz / omega);
+    this._gyroStepQuat.setFromAxisAngle(this._gyroAxisTmp, angle);
+    this.smoothedQuat.multiply(this._gyroStepQuat).normalize();
   }
 
   /**
@@ -215,17 +270,29 @@ export class WorldOrientationTracker {
     const stepDot = Math.min(1, Math.abs(this.smoothedQuat.dot(this.rawQuat)));
     const stepAngle = 2 * Math.acos(stepDot);
 
+    // If pure hardware MEMS gyroscope (rotationRate) is actively integrating 360° rotations (<60ms old),
+    // use DeviceOrientation strictly as a gentle 2.5% horizon/compass drift anchor when NOT shaking!
+    if (this.hasRotationRate && nowMs - this.lastGyroRateMs < 60) {
+      if (!this.isShaking() && this._linSpeedMps < 0.18) {
+        const calmAlpha = stepAngle < 0.003 ? 0.0 : 0.025;
+        if (calmAlpha > 0) {
+          this.smoothedQuat.slerp(this.rawQuat, calmAlpha).normalize();
+        }
+      }
+      return;
+    }
+
     let adaptiveAlpha;
     if (this._shakeScore > 0.35) {
       // During oscillatory linear wrist shaking, DeviceOrientation accelerometer gravity is corrupted by +-1.5g spikes:
       // strongly damp accelerometer tilt thrashing so the model stays pinned instead of whipping across the screen!
       adaptiveAlpha = THREE.MathUtils.clamp(0.08 + stepAngle * 1.8, 0.07, 0.19);
-    } else if (stepAngle < 0.0022 && this._angSpeedRadSec < 0.14) {
-      // Lock micro MEMS sensor noise down when holding phone dead still
-      adaptiveAlpha = 0.012;
-    } else if (stepAngle < 0.0065 && this._angSpeedRadSec < 0.22) {
+    } else if (stepAngle < 0.0030 && this._angSpeedRadSec < 0.16) {
+      // Complete stationary deadband: 0.000 movement when holding phone steady in hand!
+      adaptiveAlpha = 0.0;
+    } else if (stepAngle < 0.0075 && this._angSpeedRadSec < 0.24) {
       // Strong tremor smoothing band when steady in hand
-      adaptiveAlpha = 0.032;
+      adaptiveAlpha = 0.028;
     } else {
       adaptiveAlpha = THREE.MathUtils.clamp(
         this.baseSlerpAlpha + stepAngle * 14.5,
@@ -236,8 +303,10 @@ export class WorldOrientationTracker {
 
     // The tuning above assumes 60 Hz. Preserve its time response on devices
     // that deliver orientation events at 30, 90, or 120 Hz.
-    const sampleAlpha = 1 - Math.pow(1 - adaptiveAlpha, dtSec * 60);
-    this.smoothedQuat.slerp(this.rawQuat, sampleAlpha).normalize();
+    if (adaptiveAlpha > 0) {
+      const sampleAlpha = 1 - Math.pow(1 - adaptiveAlpha, dtSec * 60);
+      this.smoothedQuat.slerp(this.rawQuat, sampleAlpha).normalize();
+    }
   }
 
   getCameraQuaternion(out = new THREE.Quaternion(), nowMs = performance.now()) {

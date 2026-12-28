@@ -259,7 +259,7 @@ await publishBranch({
   sourceDir: rootDir,
   ignoreNames: new Set(['.git', 'node_modules', 'dist', 'test-results', '.gh-pages-deploy']),
   commitMessage:
-    'Add glass sheet, cracked surface & 3D sloped-plane detection across WebXR, XR8 SLAM & VIO',
+    'Enforce strict flat-surface lock, remove floating/bobbing motion & add still-hold/360 gyro deadband',
 });
 
 await publishBranch({
@@ -268,7 +268,7 @@ await publishBranch({
   sourceDir: distDir,
   ignoreNames: new Set(['.git']),
   extraFiles: [{ rel: '.nojekyll', contentBuffer: Buffer.alloc(0) }],
-  commitMessage: 'Deploy glass, cracked & sloped surface detection + immutable 6DoF world lock',
+  commitMessage: 'Deploy strict flat-plane accuracy, zero still-hold float & 360 shake/rotation lock',
 });
 
 // Enable or update GitHub Pages serving from gh-pages root

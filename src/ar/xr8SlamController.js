@@ -1,16 +1,13 @@
 import * as THREE from 'three';
 import { computeHorizontalSurfacePose } from './surfaceDetector.js';
+import { OneEuroFilter3D } from './oneEuroFilter.js';
 
 /**
  * 8th Wall Binary Distributed Engine (Niantic Spatial) Single-Canvas 6DoF World SLAM Controller.
- * Built strictly against 8th Wall's official `threejs-renderer.ts` & `tracking-controller.ts` contracts:
- * - Renders Three.js onto the EXACT SAME `feedCanvas` & `GLctx` inside `onRender()` right after
- *   `GlTextureRenderer.onRender()`, with `GLctx.finish()` on iOS 15.4+ (WebKit Bug #237230) and
- *   `xrRenderer.resetState()` + `clear(false, true, false)` so video & 3D pose have 0.0ms frame-slip!
- * - Passes exact `nearClipPlane` & `farClipPlane` + `pixelRectWidth` & `pixelRectHeight` to
- *   `XR8.XrController.updateCameraProjectionMatrix` so `reality.intrinsics` locks 1:1.
- * - Uses metric `origin.y` ground-plane initialization (`DETECTED_SURFACE` + `ESTIMATED_SURFACE` only,
- *   never noisy raw `FEATURE_POINT` dots) and keeps `worldAnchor` 100% IMMUTABLE once placed.
+ * - Strict flat horizontal surface detection (`DETECTED_SURFACE` & `ESTIMATED_SURFACE` only, `WORLD_UP`)
+ * - Stationary Camera Micro-Tremor Deadband + High-Beta OneEuroFilter (`beta = 55`):
+ *   0.000mm floating motion when holding the phone still, yet 0.0ms lag when shaking or rotating 360°!
+ * - Single shared `GLctx` inside `onRender()` + immutable `worldAnchor` coordinates once deployed.
  */
 export class XR8SlamController {
   constructor() {
@@ -24,6 +21,12 @@ export class XR8SlamController {
 
     this.cameraPosition = new THREE.Vector3(0, 0.48, 0);
     this.cameraQuaternion = new THREE.Quaternion();
+    this._rawSlamPos = new THREE.Vector3(0, 0.48, 0);
+    this._rawSlamQuat = new THREE.Quaternion();
+    this._hasFirstPose = false;
+    // Ultra-responsive high-beta filter kills <1mm ISO camera grain when still, with zero lag on fast motion
+    this._camPosFilter = new OneEuroFilter3D(0.85, 55.0, 1.0);
+
     this.trackingStatus = 'INITIALIZING';
     this.trackingReason = 'INITIALIZING';
     this.lastHitDistance = 0.48;
@@ -40,7 +43,7 @@ export class XR8SlamController {
     this._camFwd = new THREE.Vector3();
     this._prevCamQuat = new THREE.Quaternion();
     this._camAngularSpeed = 0;
-    this._smoothedNormal = new THREE.Vector3(0, 1, 0);
+    this._emaSurfaceY = null;
   }
 
   static waitUntilReady(timeoutMs = 6500) {
@@ -127,7 +130,7 @@ export class XR8SlamController {
     if (stage === 'surface') {
       this.surfaceConfidence = 0;
       this.surfaceLocked = false;
-      this._smoothedNormal.set(0, 1, 0);
+      this._emaSurfaceY = null;
       this._detachPixelArrayForZeroGpuStall();
     } else if (stage === 'placed') {
       this._detachPixelArrayForZeroGpuStall();
@@ -137,6 +140,8 @@ export class XR8SlamController {
   }
 
   recenter() {
+    this._hasFirstPose = false;
+    this._camPosFilter.reset();
     try {
       window.XR8?.XrController?.recenter?.();
     } catch {
@@ -188,7 +193,7 @@ export class XR8SlamController {
     r.toneMapping = THREE.ACESFilmicToneMapping;
     r.toneMappingExposure = 1.08;
     r.outputColorSpace = THREE.SRGBColorSpace;
-    r.setPixelRatio(1); // canvasWidth/canvasHeight already incorporate DPR
+    r.setPixelRatio(1);
     r.setSize(canvasWidth, canvasHeight, false);
 
     this.xrRenderer = r;
@@ -197,6 +202,56 @@ export class XR8SlamController {
       this.arScene.externalRenderer = true;
       this.arScene.canvas?.classList?.add('hidden');
       this.arScene.rebuildEnvironmentForRenderer?.(r);
+    }
+  }
+
+  /**
+   * Stabilizes 8th Wall SLAM camera pose:
+   * - Freezes sub-millimeter (<1.1mm) & sub-tenth-degree (<0.09°) ISO sensor grain when holding still
+   *   so the placed model doesn't move a hair!
+   * - Tracks 1:1 with zero phase lag the instant the user rotates or shakes the phone in any direction!
+   */
+  _updateStabilizedCameraPose(rawX, rawY, rawZ, rawQx, rawQy, rawQz, rawQw, dtSec, nowMs) {
+    this._rawSlamPos.set(rawX, rawY, rawZ);
+    this._rawSlamQuat.set(rawQx, rawQy, rawQz, rawQw).normalize();
+
+    if (!this._hasFirstPose) {
+      this._hasFirstPose = true;
+      this.cameraPosition.copy(this._rawSlamPos);
+      this.cameraQuaternion.copy(this._rawSlamQuat);
+      this._prevCamQuat.copy(this._rawSlamQuat);
+      this._camPosFilter.reset();
+      this._camPosFilter.filter(nowMs * 0.001, this._rawSlamPos, this.cameraPosition);
+      return;
+    }
+
+    if (this.cameraQuaternion.dot(this._rawSlamQuat) < 0) {
+      this._rawSlamQuat.set(-this._rawSlamQuat.x, -this._rawSlamQuat.y, -this._rawSlamQuat.z, -this._rawSlamQuat.w);
+    }
+
+    const posDelta = this.cameraPosition.distanceTo(this._rawSlamPos);
+    const angDelta = this.cameraQuaternion.angleTo(this._rawSlamQuat);
+    this._camAngularSpeed = this._camAngularSpeed * 0.55 + (angDelta / Math.max(dtSec, 0.004)) * 0.45;
+
+    const isDeadStill = posDelta < 0.0011 && angDelta < 0.0016 && this._camAngularSpeed < 0.08;
+    if (isDeadStill) {
+      // Complete deadband lock: zero floating shimmer when holding phone steady!
+      return;
+    }
+
+    if (posDelta > 0.006 || angDelta > 0.008) {
+      // Fast motion / shake / rotation in any direction -> 1:1 zero-lag lock to SLAM!
+      this._camPosFilter.filter(nowMs * 0.001, this._rawSlamPos, this.cameraPosition);
+      this.cameraPosition.copy(this._rawSlamPos);
+      this._camPosFilter.fx.xPrev = rawX;
+      this._camPosFilter.fy.xPrev = rawY;
+      this._camPosFilter.fz.xPrev = rawZ;
+      this.cameraQuaternion.copy(this._rawSlamQuat);
+    } else {
+      // Gentle micro-movement transition band
+      this._camPosFilter.filter(nowMs * 0.001, this._rawSlamPos, this.cameraPosition);
+      const rotAlpha = THREE.MathUtils.clamp(angDelta / 0.008, 0.18, 1.0);
+      this.cameraQuaternion.slerp(this._rawSlamQuat, rotAlpha).normalize();
     }
   }
 
@@ -216,6 +271,8 @@ export class XR8SlamController {
 
     this.feedCanvas = feedCanvas;
     this.arScene = arScene;
+    this._hasFirstPose = false;
+    this._camPosFilter.reset();
     this.callbacks = {
       onCameraReady,
       onQrFramePixels,
@@ -253,7 +310,6 @@ export class XR8SlamController {
     window.addEventListener('resize', this._onResize);
     window.visualViewport?.addEventListener('resize', this._onResize);
 
-    // Official TrackingControllerConfig from tracking-controller.ts (no unsupported 'scale: absolute'!)
     XR8.XrController.configure({
       disableWorldTracking: false,
       enableLighting: true,
@@ -278,8 +334,6 @@ export class XR8SlamController {
           self._initSharedWebGLRenderer(canvas, GLctx, w, h);
         }
         try {
-          // Exact CameraProjectionMatrix schema from 8th Wall tracking-controller.ts:
-          // sets ground plane at y = 0 with starting camera at y = 0.48m immediately on Frame 1!
           XR8.XrController.updateCameraProjectionMatrix({
             origin: { x: 0, y: 0.48, z: 0 },
             facing: { w: 1, x: 0, y: 0, z: 0 },
@@ -351,7 +405,6 @@ export class XR8SlamController {
           }
         }
 
-        // Exact camera extrinsic & intrinsic update matching 8th Wall's official ThreejsFactory.updateCamera()
         if (reality && self.arScene?.camera) {
           self.trackingStatus = reality.trackingStatus || 'NORMAL';
           self.trackingReason = reality.trackingReason || 'UNSPECIFIED';
@@ -373,11 +426,7 @@ export class XR8SlamController {
               Number.isFinite(z) &&
               Number.isFinite(r.w)
             ) {
-              self._prevCamQuat.copy(self.cameraQuaternion);
-              self.cameraPosition.set(x, y, z);
-              self.cameraQuaternion.set(r.x, r.y, r.z, r.w).normalize();
-              const angStep = self.cameraQuaternion.angleTo(self._prevCamQuat);
-              self._camAngularSpeed = self._camAngularSpeed * 0.6 + (angStep / dtSec) * 0.4;
+              self._updateStabilizedCameraPose(x, y, z, r.x, r.y, r.z, r.w, dtSec, now);
               self.arScene.setCameraWorldPose(self.cameraPosition, self.cameraQuaternion);
             }
           }
@@ -400,16 +449,13 @@ export class XR8SlamController {
           self._processSurfaceHitTest(XR8, dtSec);
         }
 
-        // Advance scene animations & state (actual GPU draw happens in onRender on shared GLctx!)
         self.callbacks.onTick?.(dtSec, now);
       },
       onRender: () => {
         if (!self.xrRenderer || !self.arScene) return;
-        // Official Apple WebKit Bug #237230 sync from 8th Wall threejs-renderer.ts
         if (self._needsIosFinish && self.glCtx) {
           self.glCtx.finish();
         }
-        // Reset cached Three.js WebGL state after GlTextureRenderer drew the camera background
         self.xrRenderer.resetState();
         if (self.arScene.renderer?.shadowMap?.needsUpdate) {
           self.xrRenderer.shadowMap.needsUpdate = true;
@@ -483,109 +529,39 @@ export class XR8SlamController {
     });
   }
 
+  /**
+   * Strict Flat Horizontal Plane Hit-Test:
+   * - Accepts ONLY `DETECTED_SURFACE` & `ESTIMATED_SURFACE` while genuinely aiming downward (`downDot >= 0.30`)
+   * - Requires steady camera hold (`_camAngularSpeed < 0.45`) and stable plane Y convergence before locking!
+   */
   _processSurfaceHitTest(XR8, dtSec) {
-    // 5-ray compact footprint (center + 4 perimeter rays) catches glass rims/edges when center looks
-    // through clear glass AND triangulates exact 3D surface normals across sloped & cracked surfaces!
-    const sampleCoords = [
-      [0.5, 0.5],
-      [0.43, 0.5],
-      [0.57, 0.5],
-      [0.5, 0.43],
-      [0.5, 0.57],
-    ];
-    const priority = { DETECTED_SURFACE: 3, ESTIMATED_SURFACE: 2 };
-    let bestCenterHit = null;
-    const planePoints = [];
-
-    if (typeof XR8.XrController.hitTest === 'function') {
-      for (let idx = 0; idx < sampleCoords.length; idx++) {
-        const [ux, uy] = sampleCoords[idx];
-        let rayHits = [];
-        try {
-          rayHits = XR8.XrController.hitTest(ux, uy, ['DETECTED_SURFACE', 'ESTIMATED_SURFACE']);
-        } catch {
-          rayHits = [];
-        }
-        if (!Array.isArray(rayHits)) continue;
-
-        let rayBest = null;
-        let rayScore = 0;
-        for (const h of rayHits) {
-          if (!h || !h.position) continue;
-          const d = h.distance;
-          if (!Number.isFinite(d) || d < 0.16 || d > 1.85) continue;
-          const p = priority[h.type] || 0;
-          if (p > rayScore || (p === rayScore && rayBest && d < rayBest.distance)) {
-            rayScore = p;
-            rayBest = h;
-          }
-        }
-        if (rayBest) {
-          planePoints.push(
-            new THREE.Vector3(rayBest.position.x, rayBest.position.y, rayBest.position.z)
-          );
-          if (idx === 0 || !bestCenterHit) {
-            bestCenterHit = rayBest;
-          }
-        }
+    let hits = [];
+    try {
+      if (typeof XR8.XrController.hitTest === 'function') {
+        hits = XR8.XrController.hitTest(0.5, 0.5, [
+          'DETECTED_SURFACE',
+          'ESTIMATED_SURFACE',
+        ]);
       }
-
-      // On steep sloped/cracked surfaces where horizontal plane detector hasn't merged yet,
-      // check tightly depth-coherent multi-ray feature points (strictly <=12cm spread so background never jumps!)
-      if (planePoints.length < 3) {
-        const featPts = [];
-        for (const [ux, uy] of sampleCoords) {
-          try {
-            const fHits = XR8.XrController.hitTest(ux, uy, ['FEATURE_POINT']);
-            if (Array.isArray(fHits) && fHits[0]?.position) {
-              const d = fHits[0].distance;
-              if (Number.isFinite(d) && d >= 0.20 && d <= 1.25) {
-                featPts.push({
-                  d,
-                  pt: new THREE.Vector3(
-                    fHits[0].position.x,
-                    fHits[0].position.y,
-                    fHits[0].position.z
-                  ),
-                });
-              }
-            }
-          } catch {
-            // ignore
-          }
-        }
-        if (featPts.length >= 3) {
-          const sortedD = featPts.map((f) => f.d).sort((a, b) => a - b);
-          const medD = sortedD[sortedD.length >> 1];
-          const coplanarFeats = featPts.filter((f) => Math.abs(f.d - medD) < 0.12);
-          if (coplanarFeats.length >= 3) {
-            for (const cf of coplanarFeats) planePoints.push(cf.pt);
-            if (!bestCenterHit) {
-              bestCenterHit = {
-                type: 'ESTIMATED_SURFACE',
-                position: coplanarFeats[0].pt,
-                distance: medD,
-              };
-            }
-          }
-        }
-      }
+    } catch {
+      hits = [];
     }
 
-    // Triangulate 3D surface normal from multi-ray footprint (captures sloped desks, ramps, cracked stone!)
-    if (planePoints.length >= 3) {
-      const v1 = new THREE.Vector3().subVectors(planePoints[1], planePoints[0]);
-      const v2 = new THREE.Vector3().subVectors(planePoints[2], planePoints[0]);
-      const triN = new THREE.Vector3().crossVectors(v1, v2);
-      if (triN.lengthSq() > 1e-6) {
-        triN.normalize();
-        if (triN.y < 0) triN.negate();
-        if (triN.y >= 0.40) {
-          this._smoothedNormal.lerp(triN, 0.28).normalize();
+    const priority = { DETECTED_SURFACE: 3, ESTIMATED_SURFACE: 2 };
+    let bestHit = null;
+    let bestScore = 0;
+
+    if (Array.isArray(hits)) {
+      for (const h of hits) {
+        if (!h || !h.position) continue;
+        const d = h.distance;
+        if (!Number.isFinite(d) || d < 0.20 || d > 1.65) continue;
+        const p = priority[h.type] || 0;
+        if (p > bestScore || (p === bestScore && bestHit && d < bestHit.distance)) {
+          bestScore = p;
+          bestHit = h;
         }
       }
-    } else {
-      this._smoothedNormal.lerp(new THREE.Vector3(0, 1, 0), 0.15).normalize();
     }
 
     this._camFwd.set(0, 0, -1).applyQuaternion(this.cameraQuaternion).normalize();
@@ -594,76 +570,71 @@ export class XR8SlamController {
     let pose;
     let reason = 'scanning';
 
-    if (this.lastMeanLuma < 10) {
+    if (this.lastMeanLuma < 14) {
       reason = 'dark';
       this.surfaceConfidence = Math.max(0, this.surfaceConfidence - dtSec * 1.4);
-    } else if (downDot < -0.05) {
-      // Allows sloped surfaces, cushions & shallow glass-table angles while rejecting ceiling aim
+    } else if (downDot < 0.30) {
+      // Strictly require aiming downward at a flat horizontal surface (reject walls/clutter!)
       reason = 'tilt';
-      this.surfaceConfidence = Math.max(0, this.surfaceConfidence - dtSec * 1.6);
-    } else if (bestCenterHit) {
-      this.lastHitDistance = this.lastHitDistance * 0.5 + bestCenterHit.distance * 0.5;
+      this.surfaceConfidence = Math.max(0, this.surfaceConfidence - dtSec * 1.8);
+    } else if (this._camAngularSpeed > 0.48) {
+      reason = 'moving';
+      this.surfaceConfidence = Math.max(0, this.surfaceConfidence - dtSec * 0.9);
+    } else if (bestHit) {
+      const hitY = bestHit.position.y;
+      if (this._emaSurfaceY === null) {
+        this._emaSurfaceY = hitY;
+      } else {
+        this._emaSurfaceY = this._emaSurfaceY * 0.75 + hitY * 0.25;
+      }
+      const yStable = Math.abs(hitY - this._emaSurfaceY) < 0.008;
+
+      this.lastHitDistance = this.lastHitDistance * 0.5 + bestHit.distance * 0.5;
       const flat = computeHorizontalSurfacePose(
         this.cameraQuaternion,
-        {
-          exactHitDistance: bestCenterHit.distance,
-          cameraWorldPos: this.cameraPosition,
-          surfaceNormal: this._smoothedNormal,
-          minDistance: 0.18,
-          maxDistance: 1.85,
-        },
+        { hitDistanceMeters: bestHit.distance, cameraWorldPos: this.cameraPosition, minDistance: 0.20, maxDistance: 1.65 },
         true
       );
       pose = {
-        position: new THREE.Vector3(
-          bestCenterHit.position.x,
-          bestCenterHit.position.y,
-          bestCenterHit.position.z
-        ),
+        position: new THREE.Vector3(bestHit.position.x, this._emaSurfaceY, bestHit.position.z),
         quaternion: flat.quaternion,
         downDot,
-        hitDistance: bestCenterHit.distance,
+        hitDistance: bestHit.distance,
       };
-      const rate = bestCenterHit.type === 'DETECTED_SURFACE' ? 1.9 : 1.55;
-      this.surfaceConfidence = Math.min(1, this.surfaceConfidence + dtSec * rate);
-    } else if (downDot >= 0.06 && this._camAngularSpeed < 0.95) {
-      // Transparent glass sheet / ultra-smooth surface fallback in 6DoF SLAM space
+      if (yStable) {
+        const rate = bestHit.type === 'DETECTED_SURFACE' ? 1.75 : 1.3;
+        this.surfaceConfidence = Math.min(1, this.surfaceConfidence + dtSec * rate);
+      } else {
+        this.surfaceConfidence = Math.max(0, this.surfaceConfidence - dtSec * 0.4);
+      }
+    } else if (this.trackingStatus === 'NORMAL' && downDot >= 0.34 && this._camAngularSpeed < 0.35) {
       const est = computeHorizontalSurfacePose(
         this.cameraQuaternion,
-        {
-          surfaceY: 0,
-          cameraWorldPos: this.cameraPosition,
-          surfaceNormal: this._smoothedNormal,
-          minDistance: 0.22,
-          maxDistance: 1.45,
-        },
+        { surfaceY: 0, cameraWorldPos: this.cameraPosition, minDistance: 0.22, maxDistance: 1.45 },
         true
       );
       this.lastHitDistance = est.hitDistance;
       pose = est;
-      this.surfaceConfidence = Math.min(1, this.surfaceConfidence + dtSec * 1.35);
+      this.surfaceConfidence = Math.min(1, this.surfaceConfidence + dtSec * 1.15);
     } else {
-      reason = 'moving';
-      this.surfaceConfidence = Math.max(0, this.surfaceConfidence - dtSec * 0.55);
+      reason = 'scanning';
+      this.surfaceConfidence = Math.max(0, this.surfaceConfidence - dtSec * 0.65);
     }
 
     if (!pose) {
       pose = computeHorizontalSurfacePose(
         this.cameraQuaternion,
-        {
-          surfaceY: 0,
-          cameraWorldPos: this.cameraPosition,
-          surfaceNormal: this._smoothedNormal,
-          minDistance: 0.22,
-          maxDistance: 1.45,
-        },
+        { surfaceY: 0, cameraWorldPos: this.cameraPosition, minDistance: 0.22, maxDistance: 1.45 },
         true
       );
     }
 
-    if (!this.surfaceLocked && this.surfaceConfidence >= 0.94) {
+    if (!this.surfaceLocked && this.surfaceConfidence >= 0.96) {
       this.surfaceLocked = true;
-    } else if (this.surfaceLocked && (this.lastMeanLuma < 10 || this.surfaceConfidence < 0.25)) {
+    } else if (
+      this.surfaceLocked &&
+      (this.lastMeanLuma < 14 || downDot < 0.12 || this.surfaceConfidence < 0.25)
+    ) {
       this.surfaceLocked = false;
     }
 

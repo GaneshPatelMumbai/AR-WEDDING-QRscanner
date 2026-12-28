@@ -81,12 +81,12 @@ export class WeddingARScene {
     this.qrAnchorGroup.visible = false;
     this.scene.add(this.qrAnchorGroup);
 
-    // Shadow-catcher right on the physical surface plane (z = 0)
+    // Shadow-catcher right on the physical surface plane (z = 0.0001)
     const shadowGeo = new THREE.PlaneGeometry(0.56, 0.56);
     const shadowMat = new THREE.ShadowMaterial({ opacity: 0.48, transparent: true });
     this.shadowPlane = new THREE.Mesh(shadowGeo, shadowMat);
     this.shadowPlane.receiveShadow = true;
-    this.shadowPlane.position.set(0, 0, 0.0005);
+    this.shadowPlane.position.set(0, 0, 0.0001);
     this.qrAnchorGroup.add(this.shadowPlane);
     this._shadowGeo = shadowGeo;
     this._shadowMat = shadowMat;
@@ -256,7 +256,7 @@ export class WeddingARScene {
       depthWrite: false,
     });
     this.contactShadowMesh = new THREE.Mesh(this._contactGeo, this._contactMat);
-    this.contactShadowMesh.position.set(0, 0, 0.0008);
+    this.contactShadowMesh.position.set(0, 0, 0.00015);
     this.pinchGroup.add(this.contactShadowMesh);
   }
 
@@ -722,12 +722,10 @@ export class WeddingARScene {
 
     this.qrAnchorGroup.visible = true;
 
-    // Subtle surface hover (~8mm) keeps card grounded with realistic contact & directional shadow
-    const floatZ = this.config.qr?.floatHeightMeters ?? 0.008;
-    const bobAmp = this.config.qr?.bobAmplitudeMeters ?? 0.0014;
-    const bobFreq = this.config.qr?.bobFrequencyHz ?? 0.65;
-    const bobOffset = Math.sin(timeSec * Math.PI * 2 * bobFreq) * bobAmp;
-    this.floatGroup.position.set(0, 0, floatZ + bobOffset);
+    // Seat card base (thickness 2.0mm) dead flush on the physical surface (z = 0.0022 -> bottom at +0.2mm)
+    // with ZERO sine-wave bobbing so the deployed model never floats or moves a fraction of a millimeter when held still!
+    const flushZ = this.config.qr?.floatHeightMeters ?? 0.0022;
+    this.floatGroup.position.set(0, 0, flushZ);
 
     // Card scale grow (0 -> 1, easeOutBack)
     const growScale =

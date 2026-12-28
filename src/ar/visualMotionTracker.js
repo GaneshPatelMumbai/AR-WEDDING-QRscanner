@@ -381,8 +381,9 @@ export class VisualMotionTracker {
     scaleRatio = THREE.MathUtils.clamp(scaleRatio, 0.86, 1.16);
 
     const shiftMagPx = Math.hypot(meanRx, meanRy);
-    const effRx = shiftMagPx < 0.32 ? 0 : meanRx;
-    const effRy = shiftMagPx < 0.32 ? 0 : meanRy;
+    // Strict 0.62px stationary deadband eliminates indoor ISO camera grain float when holding phone still!
+    const effRx = shiftMagPx < 0.62 ? 0 : meanRx;
+    const effRy = shiftMagPx < 0.62 ? 0 : meanRy;
     const Z = THREE.MathUtils.clamp(sceneDepthMeters, 0.2, 2.4);
 
     const dCam = new THREE.Vector3(
@@ -537,13 +538,13 @@ export class VisualMotionTracker {
       if (!this.prevGyroQuat) this.prevGyroQuat = cameraWorldQuat.clone();
 
       const stepAngle = cameraWorldQuat.angleTo(this.prevGyroQuat);
-      // Only compare adjacent dt when not bridging across preserved pre-shake reference
+      // Gate off optical-flow translation during ANY active camera rotation (> 0.35 rad/s ~ 20 deg/s) or shake!
+      // This prevents 16-33ms video-vs-IMU timestamp latency during 360° rotations from leaking into fake translation drift!
+      const isActivelyRotating = !this._wasShaking && (stepAngle / dtSec > 0.35 || stepAngle > 0.024);
       const frameBlurredOrShaking =
-        isShaking || (!this._wasShaking && (stepAngle / dtSec > 2.1 || stepAngle > 0.075));
+        isShaking || (!this._wasShaking && (stepAngle / dtSec > 1.8 || stepAngle > 0.065));
 
       if (frameBlurredOrShaking) {
-        // CRITICAL: Do NOT overwrite prevLuma/prevGyroQuat with motion-blurred shake frames!
-        // Preserving the last sharp frame lets the first calm post-shake frame recover net displacement cleanly.
         this._wasShaking = true;
         this.posFilter.filter(nowMs * 0.001, this._rawCamWorldPos, this.cameraWorldPos);
         return {
@@ -564,7 +565,7 @@ export class VisualMotionTracker {
         this.currCoarse
       );
 
-      if (matches.length >= 4 && stepAngle < 0.30) {
+      if (!isActivelyRotating && matches.length >= 5 && stepAngle < 0.025) {
         const sim = this._decomposeSimilarity(
           matches,
           this.prevGyroQuat,
@@ -574,13 +575,15 @@ export class VisualMotionTracker {
           cy,
           sceneDepthMeters
         );
-        if (sim && sim.spread < 1.3) {
+        if (sim && sim.inliers >= 5 && sim.spread < 1.05) {
           inlierCount = sim.inliers;
           stepScaleRatio = sim.scaleRatio ?? 1.0;
           const stepLen = sim.dCam.length();
-          if (stepLen > 0.08) sim.dCam.multiplyScalar(0.08 / stepLen);
-          sim.dCam.applyQuaternion(cameraWorldQuat);
-          this._rawCamWorldPos.add(sim.dCam);
+          if (stepLen > 0.0012) {
+            if (stepLen > 0.07) sim.dCam.multiplyScalar(0.07 / stepLen);
+            sim.dCam.applyQuaternion(cameraWorldQuat);
+            this._rawCamWorldPos.add(sim.dCam);
+          }
         }
       }
 
