@@ -577,9 +577,8 @@ export class VisualMotionTracker {
         if (sim && sim.spread < 1.3) {
           inlierCount = sim.inliers;
           stepScaleRatio = sim.scaleRatio ?? 1.0;
-          const maxStep = this._wasShaking ? 0.16 : 0.10;
           const stepLen = sim.dCam.length();
-          if (stepLen > maxStep) sim.dCam.multiplyScalar(maxStep / stepLen);
+          if (stepLen > 0.08) sim.dCam.multiplyScalar(0.08 / stepLen);
           sim.dCam.applyQuaternion(cameraWorldQuat);
           this._rawCamWorldPos.add(sim.dCam);
         }
@@ -606,14 +605,13 @@ export class VisualMotionTracker {
         );
         if (
           kfSim &&
-          kfSim.inliers >= 5 &&
-          kfSim.spread < 1.25 &&
-          Math.abs((kfSim.scaleRatio ?? 1) - 1.0) < 0.08
+          kfSim.inliers >= 6 &&
+          kfSim.spread < 1.1 &&
+          Math.abs((kfSim.scaleRatio ?? 1) - 1.0) < 0.05
         ) {
           this._kfWorldPos.copy(kfSim.dCam).applyQuaternion(cameraWorldQuat).add(bestKf.worldPos);
-          if (this._kfWorldPos.distanceTo(bestKf.worldPos) < 0.14) {
-            const snapAlpha = this._wasShaking ? 0.45 : 0.24;
-            this._rawCamWorldPos.lerp(this._kfWorldPos, snapAlpha);
+          if (this._kfWorldPos.distanceTo(bestKf.worldPos) < 0.08) {
+            this._rawCamWorldPos.lerp(this._kfWorldPos, 0.22);
             inlierCount = Math.max(inlierCount, kfSim.inliers);
           }
         }
@@ -632,7 +630,6 @@ export class VisualMotionTracker {
         );
       }
 
-      const recoveringFromShake = this._wasShaking && inlierCount >= 4;
       this._wasShaking = false;
       const radius = this._rawCamWorldPos.length();
       if (radius > this.maxWorkspaceRadius) {
@@ -640,13 +637,6 @@ export class VisualMotionTracker {
       }
 
       this.posFilter.filter(nowMs * 0.001, this._rawCamWorldPos, this.cameraWorldPos);
-      if (recoveringFromShake) {
-        // Snap low-pass filter immediately onto recovered sharp post-shake world coordinate (no 200ms post-shake slide!)
-        this.cameraWorldPos.lerp(this._rawCamWorldPos, 0.82);
-        this.posFilter.fx.xPrev = this.cameraWorldPos.x;
-        this.posFilter.fy.xPrev = this.cameraWorldPos.y;
-        this.posFilter.fz.xPrev = this.cameraWorldPos.z;
-      }
       this.prevGyroQuat.copy(cameraWorldQuat);
     } else {
       const features = this._selectGridFeatures(this.prevLuma, this.w, this.h, scx, scy);

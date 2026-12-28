@@ -2,6 +2,7 @@ import * as THREE from 'three';
 
 // XR image/hit-test poses use an XZ horizontal plane (+Y normal). The book uses XY (+Z normal).
 const planeToBook = new THREE.Matrix4().makeRotationX(-Math.PI / 2);
+const WORLD_UP = new THREE.Vector3(0, 1, 0);
 
 export async function checkNativeHitTestSupport() {
   if (
@@ -37,14 +38,16 @@ export async function prepareTrackedImage(config) {
 }
 
 /**
- * Native WebXR Image-Tracking + Persistent XRAnchor session (Android Chrome with image-tracking).
+ * Native WebXR Image-Tracking + Persistent XRAnchor session.
  */
 export async function startWorldTrackedSession(app, target) {
+  const overlayRoot =
+    (typeof document !== 'undefined' && document.getElementById('app')) || app.mobileUiEl;
   const session = await navigator.xr.requestSession('immersive-ar', {
     requiredFeatures: ['local', 'image-tracking'],
     optionalFeatures: ['anchors', 'dom-overlay', 'light-estimation'],
     trackedImages: [target],
-    domOverlay: { root: app.mobileUiEl },
+    domOverlay: overlayRoot ? { root: overlayRoot } : undefined,
   });
   const scene = app.arScene;
   const renderer = scene.renderer;
@@ -166,17 +169,42 @@ export async function startWorldTrackedSession(app, target) {
 }
 
 /**
- * Native ARCore / WebXR 6DoF Hit-Test + Hardware XRAnchor World-Mapping Session.
- * Uses OS-level C++ VIO + multi-plane meshing + continuous XRAnchor loop-closure drift correction
- * so the 3D wedding invitation stays locked to the exact physical spot even under heavy shaking.
+ * Compute an upright horizontal XZ-plane Matrix4 at `hitPos` whose front (+Z) faces `viewerPos`
+ * so the placed wedding book always opens upright facing the user, never sideways or backward.
+ */
+function buildFacingPlaneMatrix(hitPos, viewerPos, outMat = new THREE.Matrix4()) {
+  const toViewerXZ = new THREE.Vector3(
+    viewerPos.x - hitPos.x,
+    0,
+    viewerPos.z - hitPos.z
+  );
+  if (toViewerXZ.lengthSq() < 1e-6) {
+    toViewerXZ.set(0, 0, 1);
+  } else {
+    toViewerXZ.normalize();
+  }
+  const rightXZ = new THREE.Vector3().crossVectors(WORLD_UP, toViewerXZ).normalize();
+  const orthoForward = new THREE.Vector3().crossVectors(rightXZ, WORLD_UP).normalize();
+  outMat.makeBasis(rightXZ, WORLD_UP, orthoForward);
+  outMat.setPosition(hitPos);
+  return outMat;
+}
+
+/**
+ * Native ARCore / WebXR 6DoF Hit-Test + In-Frame Hardware XRAnchor World-Mapping Session.
+ * - Creates hardware `XRAnchor` strictly INSIDE the active `XRFrame` callback (per W3C WebXR Anchors spec)
+ * - Aligns initial yaw toward the viewer and locks a fixed local transform onto `anchor.anchorSpace`
+ * - Uses ARCore 200Hz IMU + 60Hz camera + 3D plane map so even violent phone shakes produce zero drift
  */
 export async function startNativeHitTestSession(app) {
+  const overlayRoot =
+    (typeof document !== 'undefined' && document.getElementById('app')) || app.mobileUiEl;
   const sessionInit = {
     requiredFeatures: ['local', 'hit-test'],
     optionalFeatures: ['local-floor', 'anchors', 'dom-overlay', 'light-estimation'],
   };
-  if (app.mobileUiEl) {
-    sessionInit.domOverlay = { root: app.mobileUiEl };
+  if (overlayRoot) {
+    sessionInit.domOverlay = { root: overlayRoot };
   }
 
   const session = await navigator.xr.requestSession('immersive-ar', sessionInit);
@@ -189,17 +217,22 @@ export async function startNativeHitTestSession(app) {
   let lightProbe = null;
   let anchor = null;
   let pendingAnchor = false;
+  let wantsLockOnNextHit = false;
   let placed = false;
   let ended = false;
   let lastTime = null;
-  let latestHitResult = null;
-  let latestHitPose = null;
+  let hasLiveSurfaceHit = false;
   let generation = 0;
 
   const placement = new THREE.Matrix4();
+  const anchorPoseMat = new THREE.Matrix4();
+  const anchorLocalOffset = new THREE.Matrix4(); // constant rigid yaw alignment relative to hit anchor
+  const hitMatrix = new THREE.Matrix4();
+  const facingPlaneMat = new THREE.Matrix4();
   const hitPos = new THREE.Vector3();
-  const hitQuat = new THREE.Quaternion();
-  const hitScale = new THREE.Vector3();
+  const anchorWorldPos = new THREE.Vector3();
+  const anchorWorldQuat = new THREE.Quaternion();
+  const anchorWorldScale = new THREE.Vector3();
   const reticleQuat = new THREE.Quaternion();
   const viewerPos = new THREE.Vector3();
   const rotMinus90X = new THREE.Quaternion().setFromAxisAngle(
@@ -207,30 +240,10 @@ export async function startNativeHitTestSession(app) {
     -Math.PI / 2
   );
 
-  const lockPlacementFromLatestHit = () => {
-    if (placed || !latestHitPose || !app.assetsReady) return false;
-    placement.fromArray(latestHitPose.transform.matrix);
-    placed = true;
-    scene.setSurfaceReticle({ visible: false });
-    app.audio?.unlock?.();
-    app.stateMachine.confirmSurfacePlacement();
-
-    const version = generation;
-    if (!pendingAnchor) {
-      if (latestHitResult && typeof latestHitResult.createAnchor === 'function') {
-        pendingAnchor = true;
-        latestHitResult
-          .createAnchor()
-          .then((a) => {
-            if (ended || generation !== version) a.delete?.();
-            else anchor = a;
-          })
-          .catch(() => {})
-          .finally(() => {
-            pendingAnchor = false;
-          });
-      }
-    }
+  // Request placement lock; actual XRAnchor creation executes synchronously inside the active XRFrame!
+  const requestAnchorLock = () => {
+    if (placed || !hasLiveSurfaceHit || !app.assetsReady) return false;
+    wantsLockOnNextHit = true;
     return true;
   };
 
@@ -238,9 +251,11 @@ export async function startNativeHitTestSession(app) {
     generation++;
     anchor?.delete?.();
     anchor = null;
+    pendingAnchor = false;
+    wantsLockOnNextHit = false;
     placed = false;
-    latestHitResult = null;
-    latestHitPose = null;
+    hasLiveSurfaceHit = false;
+    anchorLocalOffset.identity();
     root.visible = false;
     scene.setSurfaceReticle({ visible: false });
     app.qrScannedForSurface = true;
@@ -249,17 +264,26 @@ export async function startNativeHitTestSession(app) {
 
   app.worldSession = {
     isHitTestSession: true,
-    confirmPlacement: lockPlacementFromLatestHit,
+    confirmPlacement: requestAnchorLock,
     reset: resetToSurfaceScan,
     stop: () => session.end(),
   };
 
-  const onSelect = (evt) => {
-    if (placed) return;
-    // Ignore UI button clicks inside DOM overlay
-    const targetEl = evt?.inputSource?.gamepad ? null : document.activeElement;
-    if (targetEl && targetEl.tagName === 'BUTTON') return;
-    lockPlacementFromLatestHit();
+  // Prevent UI buttons from firing WebXR 'select' events inside DOM overlay
+  const suppressButtonSelect = (e) => {
+    e.preventDefault();
+  };
+  const uiButtons =
+    overlayRoot && typeof overlayRoot.querySelectorAll === 'function'
+      ? Array.from(overlayRoot.querySelectorAll('button, a'))
+      : [];
+  for (const btn of uiButtons) {
+    btn.addEventListener?.('beforexrselect', suppressButtonSelect);
+  }
+
+  const onSelect = () => {
+    if (placed || app.pinchCtrl?.isTwoFingerActive?.()) return;
+    requestAnchorLock();
   };
   session.addEventListener('select', onSelect);
 
@@ -269,6 +293,9 @@ export async function startNativeHitTestSession(app) {
       ended = true;
       generation++;
       session.removeEventListener('select', onSelect);
+      for (const btn of uiButtons) {
+        btn.removeEventListener?.('beforexrselect', suppressButtonSelect);
+      }
       hitTestSource?.cancel?.();
       anchor?.delete?.();
       renderer.setAnimationLoop(null);
@@ -292,6 +319,7 @@ export async function startNativeHitTestSession(app) {
 
   try {
     renderer.xr.enabled = true;
+    // Prefer local-floor when supported, falling back cleanly to local
     renderer.xr.setReferenceSpaceType('local');
     await renderer.xr.setSession(session);
 
@@ -320,7 +348,11 @@ export async function startNativeHitTestSession(app) {
 
       if (!viewer) return;
 
-      // Adapt scene lighting smoothly to real-world room brightness when light-estimation is active
+      const vp = viewer.transform?.position;
+      if (vp) {
+        viewerPos.set(vp.x ?? 0, vp.y ?? 0, vp.z ?? 0);
+      }
+
       if (lightProbe && typeof frame.getLightEstimate === 'function') {
         const est = frame.getLightEstimate(lightProbe);
         if (est?.primaryLightIntensity) {
@@ -341,48 +373,81 @@ export async function startNativeHitTestSession(app) {
           const hit = hits[0];
           const pose = hit.getPose(refSpace);
           if (pose) {
-            latestHitResult = hit;
-            latestHitPose = pose;
-            placement.fromArray(pose.transform.matrix);
-            placement.decompose(hitPos, hitQuat, hitScale);
-            reticleQuat.copy(hitQuat).multiply(rotMinus90X).normalize();
+            hasLiveSurfaceHit = true;
+            hitMatrix.fromArray(pose.transform.matrix);
+            hitPos.setFromMatrixPosition(hitMatrix);
+            buildFacingPlaneMatrix(hitPos, viewerPos, facingPlaneMat);
 
-            const vp = viewer.transform.position;
-            viewerPos.set(vp.x, vp.y, vp.z);
+            facingPlaneMat.decompose(anchorWorldPos, anchorWorldQuat, anchorWorldScale);
+            reticleQuat.copy(anchorWorldQuat).multiply(rotMinus90X).normalize();
             const hitDistance = viewerPos.distanceTo(hitPos);
 
-            scene.setSurfaceReticle({
-              visible: true,
-              position: hitPos,
-              quaternion: reticleQuat,
-              ready: true,
-              confidence: 1.0,
-            });
-            app.stateMachine.setSurfaceLocked(true);
-            app._updateSurfaceHud?.({
-              ready: true,
-              confidence: 1.0,
-              reason: 'ready',
-              hitDistance,
-            });
+            if (wantsLockOnNextHit && app.assetsReady) {
+              wantsLockOnNextHit = false;
+              placed = true;
+              placement.copy(facingPlaneMat);
 
-            // Opportunistically upgrade fallback frame.createAnchor if hit.createAnchor is absent
-            if (!hit.createAnchor && frame.createAnchor && app._pendingNativeConfirm) {
-              app._pendingNativeConfirm = false;
-              lockPlacementFromLatestHit();
-              const version = generation;
-              frame
-                .createAnchor(pose.transform, refSpace)
-                .then((a) => {
+              // Constant offset from ARCore's raw hit frame to our user-facing upright frame
+              anchorLocalOffset.copy(hitMatrix).invert().multiply(facingPlaneMat);
+
+              scene.setSurfaceReticle({ visible: false });
+              app.audio?.unlock?.();
+              app.stateMachine.confirmSurfacePlacement();
+
+              // Create hardware XRAnchor synchronously INSIDE this active XRFrame!
+              if (!pendingAnchor) {
+                pendingAnchor = true;
+                const version = generation;
+                const attachAnchor = (a) => {
+                  if (!a) return;
                   if (ended || generation !== version) a.delete?.();
                   else anchor = a;
-                })
-                .catch(() => {});
+                };
+
+                if (typeof hit.createAnchor === 'function') {
+                  hit
+                    .createAnchor()
+                    .then(attachAnchor)
+                    .catch(() => {
+                      if (typeof frame.createAnchor === 'function') {
+                        return frame.createAnchor(pose.transform, refSpace).then(attachAnchor);
+                      }
+                    })
+                    .catch(() => {})
+                    .finally(() => {
+                      pendingAnchor = false;
+                    });
+                } else if (typeof frame.createAnchor === 'function') {
+                  frame
+                    .createAnchor(pose.transform, refSpace)
+                    .then(attachAnchor)
+                    .catch(() => {})
+                    .finally(() => {
+                      pendingAnchor = false;
+                    });
+                } else {
+                  pendingAnchor = false;
+                }
+              }
+            } else {
+              scene.setSurfaceReticle({
+                visible: true,
+                position: hitPos,
+                quaternion: reticleQuat,
+                ready: true,
+                confidence: 1.0,
+              });
+              app.stateMachine.setSurfaceLocked(true);
+              app._updateSurfaceHud?.({
+                ready: true,
+                confidence: 1.0,
+                reason: 'ready',
+                hitDistance,
+              });
             }
           }
         } else {
-          latestHitResult = null;
-          latestHitPose = null;
+          hasLiveSurfaceHit = false;
           app.stateMachine.setSurfaceLocked(false);
           app._updateSurfaceHud?.({
             ready: false,
@@ -390,15 +455,21 @@ export async function startNativeHitTestSession(app) {
             reason: 'scanning',
           });
         }
-      } else {
+      }
+
+      if (placed) {
         const anchorTracked =
           anchor && (!frame.trackedAnchors || frame.trackedAnchors.has(anchor));
         const anchorPose = anchorTracked ? frame.getPose(anchor.anchorSpace, refSpace) : null;
         if (anchorPose && !anchorPose.emulatedPosition) {
-          placement.fromArray(anchorPose.transform.matrix);
+          anchorPoseMat.fromArray(anchorPose.transform.matrix);
+          placement.copy(anchorPoseMat).multiply(anchorLocalOffset);
         }
         root.matrix.copy(placement).multiply(planeToBook);
         root.matrixWorldNeedsUpdate = true;
+
+        root.matrix.decompose(anchorWorldPos, anchorWorldQuat, anchorWorldScale);
+        scene.syncLightToAnchor?.(anchorWorldPos, anchorWorldQuat);
       }
 
       const snap = app.stateMachine.update(

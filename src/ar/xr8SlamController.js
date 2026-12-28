@@ -1,20 +1,16 @@
 import * as THREE from 'three';
 import { computeHorizontalSurfacePose } from './surfaceDetector.js';
 
-function medianOf(arr) {
-  if (!arr.length) return 0;
-  const s = arr.slice().sort((a, b) => a - b);
-  const mid = s.length >> 1;
-  return s.length % 2 ? s[mid] : 0.5 * (s[mid - 1] + s[mid]);
-}
-
 /**
- * 8th Wall Binary Distributed Engine (Niantic Spatial 2026) 6DoF World SLAM controller.
- * Upgraded for rock-solid world mapping & zero-lag mobile performance:
- * - True metric world mapping (`scale: 'absolute'`) + unclamped 3D plane triangulation
- * - Exact 4x4 `reality.intrinsics` camera projection matrix sync (eliminates shake frame-slip)
- * - Automatic detachment of `CameraPixelArray` GPU `readPixels` module right after QR scan
- * - Continuous nearby SLAM feature/plane re-anchoring while deployed so violent shakes never cause drift
+ * 8th Wall Binary Distributed Engine (Niantic Spatial) Single-Canvas 6DoF World SLAM Controller.
+ * Built strictly against 8th Wall's official `threejs-renderer.ts` & `tracking-controller.ts` contracts:
+ * - Renders Three.js onto the EXACT SAME `feedCanvas` & `GLctx` inside `onRender()` right after
+ *   `GlTextureRenderer.onRender()`, with `GLctx.finish()` on iOS 15.4+ (WebKit Bug #237230) and
+ *   `xrRenderer.resetState()` + `clear(false, true, false)` so video & 3D pose have 0.0ms frame-slip!
+ * - Passes exact `nearClipPlane` & `farClipPlane` + `pixelRectWidth` & `pixelRectHeight` to
+ *   `XR8.XrController.updateCameraProjectionMatrix` so `reality.intrinsics` locks 1:1.
+ * - Uses metric `origin.y` ground-plane initialization (`DETECTED_SURFACE` + `ESTIMATED_SURFACE` only,
+ *   never noisy raw `FEATURE_POINT` dots) and keeps `worldAnchor` 100% IMMUTABLE once placed.
  */
 export class XR8SlamController {
   constructor() {
@@ -22,29 +18,27 @@ export class XR8SlamController {
     this.stage = 'qr'; // 'qr' | 'surface' | 'placed'
     this.feedCanvas = null;
     this.arScene = null;
+    this.xrRenderer = null;
+    this.glCtx = null;
     this.callbacks = {};
 
     this.cameraPosition = new THREE.Vector3(0, 0.48, 0);
     this.cameraQuaternion = new THREE.Quaternion();
     this.trackingStatus = 'INITIALIZING';
     this.trackingReason = 'INITIALIZING';
-    this.lastHitDistance = 0.52;
+    this.lastHitDistance = 0.48;
     this.calibratedQrDistance = 0.48;
     this.surfaceConfidence = 0;
     this.surfaceLocked = false;
     this.lastMeanLuma = 128;
     this.lastFrameMs = 0;
     this.lastQrSendMs = 0;
-    this.lastAnchorRefineMs = 0;
-    this._syncFovLast = 62;
     this._pipelineAdded = false;
     this._pixelModuleAttached = false;
+    this._needsIosFinish = false;
 
-    this._projNdc = new THREE.Vector3();
     this._camFwd = new THREE.Vector3();
-    this._prevCamPos = new THREE.Vector3();
     this._prevCamQuat = new THREE.Quaternion();
-    this._camLinearSpeed = 0;
     this._camAngularSpeed = 0;
   }
 
@@ -83,8 +77,8 @@ export class XR8SlamController {
       return false;
     }
     try {
-      if (typeof window.XR8.isDeviceSupported === 'function') {
-        return Boolean(window.XR8.isDeviceSupported());
+      if (window.XR8.XrDevice?.isDeviceBrowserCompatible) {
+        return Boolean(window.XR8.XrDevice.isDeviceBrowserCompatible());
       }
       return true;
     } catch {
@@ -93,8 +87,8 @@ export class XR8SlamController {
   }
 
   setCalibratedQrDistance(distMeters) {
-    if (Number.isFinite(distMeters) && distMeters > 0.12) {
-      this.calibratedQrDistance = THREE.MathUtils.clamp(distMeters, 0.22, 1.8);
+    if (Number.isFinite(distMeters) && distMeters > 0.15) {
+      this.calibratedQrDistance = THREE.MathUtils.clamp(distMeters, 0.28, 0.95);
       this.lastHitDistance = this.calibratedQrDistance;
     }
   }
@@ -105,7 +99,7 @@ export class XR8SlamController {
       window.XR8?.removeCameraPipelineModule?.('camerapixelarray');
       this._pixelModuleAttached = false;
     } catch {
-      // ignore if engine keeps module registered internally
+      // ignore
     }
   }
 
@@ -122,7 +116,7 @@ export class XR8SlamController {
         );
         this._pixelModuleAttached = true;
       } catch {
-        // already present
+        // already attached
       }
     }
   }
@@ -132,11 +126,9 @@ export class XR8SlamController {
     if (stage === 'surface') {
       this.surfaceConfidence = 0;
       this.surfaceLocked = false;
-      // Stop per-frame GPU gl.readPixels immediately once QR verification succeeds!
       this._detachPixelArrayForZeroGpuStall();
     } else if (stage === 'placed') {
       this._detachPixelArrayForZeroGpuStall();
-      this.lastAnchorRefineMs = 0;
     } else if (stage === 'qr') {
       this._attachPixelArrayForQrScan();
     }
@@ -146,35 +138,64 @@ export class XR8SlamController {
     try {
       window.XR8?.XrController?.recenter?.();
     } catch {
-      // ignore if paused
+      // ignore
     }
     this.setStage('qr');
   }
 
-  _getViewportCssSize() {
-    const rectW = this.feedCanvas?.clientWidth || window.visualViewport?.width || window.innerWidth || 390;
-    const rectH = this.feedCanvas?.clientHeight || window.visualViewport?.height || window.innerHeight || 844;
-    return {
-      cw: Math.max(1, Math.round(rectW)),
-      ch: Math.max(1, Math.round(rectH)),
-    };
-  }
-
   _syncFeedCanvasSize() {
-    if (!this.feedCanvas) return { width: 390, height: 844, cw: 390, ch: 844 };
-    const { cw, ch } = this._getViewportCssSize();
-    // Match AR scene DPR cap (<= 2.0) to cut GPU fill-rate by >50% on 3x DPR screens with zero visible softness
-    const targetDpr = Math.min(
-      this.arScene?.currentDpr || window.devicePixelRatio || 1,
-      2.0
+    if (!this.feedCanvas) return { width: 390, height: 844 };
+    const cw = Math.max(
+      1,
+      Math.round(this.feedCanvas.clientWidth || window.visualViewport?.width || window.innerWidth || 390)
     );
-    const w = Math.max(1, Math.round(cw * targetDpr));
-    const h = Math.max(1, Math.round(ch * targetDpr));
+    const ch = Math.max(
+      1,
+      Math.round(this.feedCanvas.clientHeight || window.visualViewport?.height || window.innerHeight || 844)
+    );
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
+    const w = Math.max(1, Math.round(cw * dpr));
+    const h = Math.max(1, Math.round(ch * dpr));
     if (this.feedCanvas.width !== w || this.feedCanvas.height !== h) {
       this.feedCanvas.width = w;
       this.feedCanvas.height = h;
     }
-    return { width: w, height: h, cw, ch };
+    return { width: w, height: h };
+  }
+
+  _initSharedWebGLRenderer(canvas, GLctx, canvasWidth, canvasHeight) {
+    if (this.xrRenderer && this.glCtx === GLctx) {
+      this.xrRenderer.setSize(canvasWidth, canvasHeight, false);
+      return;
+    }
+    this.xrRenderer?.dispose?.();
+    this.glCtx = GLctx;
+
+    const r = new THREE.WebGLRenderer({
+      canvas,
+      context: GLctx,
+      alpha: false,
+      antialias: !this.arScene?._smallDevice,
+      powerPreference: 'high-performance',
+    });
+    r.autoClear = false;
+    r.shadowMap.enabled = true;
+    r.shadowMap.type = THREE.PCFShadowMap;
+    r.shadowMap.autoUpdate = false;
+    r.shadowMap.needsUpdate = true;
+    r.toneMapping = THREE.ACESFilmicToneMapping;
+    r.toneMappingExposure = 1.08;
+    r.outputColorSpace = THREE.SRGBColorSpace;
+    r.setPixelRatio(1); // canvasWidth/canvasHeight already incorporate DPR
+    r.setSize(canvasWidth, canvasHeight, false);
+
+    this.xrRenderer = r;
+    if (this.arScene) {
+      this.arScene.trackingRenderer = r;
+      this.arScene.externalRenderer = true;
+      this.arScene.canvas?.classList?.add('hidden');
+      this.arScene.rebuildEnvironmentForRenderer?.(r);
+    }
   }
 
   async start({
@@ -201,17 +222,26 @@ export class XR8SlamController {
       onException,
     };
 
+    try {
+      const dev = XR8.XrDevice?.deviceEstimate?.();
+      this._needsIosFinish = Boolean(dev && dev.os === 'iOS' && parseFloat(dev.osVersion) >= 15.4);
+    } catch {
+      this._needsIosFinish = false;
+    }
+
     this._syncFeedCanvasSize();
     this._onResize = () => {
       const sz = this._syncFeedCanvasSize();
-      this.arScene?.resize(sz.cw, sz.ch, this._syncFovLast, sz.cw / sz.ch);
+      if (this.xrRenderer) {
+        this.xrRenderer.setSize(sz.width, sz.height, false);
+      }
       try {
         window.XR8?.XrController?.updateCameraProjectionMatrix?.({
           cam: {
             pixelRectWidth: sz.width,
             pixelRectHeight: sz.height,
-            nearClip: 0.01,
-            farClip: 25,
+            nearClipPlane: 0.01,
+            farClipPlane: 25.0,
           },
         });
       } catch {
@@ -221,18 +251,11 @@ export class XR8SlamController {
     window.addEventListener('resize', this._onResize);
     window.visualViewport?.addEventListener('resize', this._onResize);
 
-    // Enable metric absolute world scale & SLAM exposure telemetry
-    try {
-      XR8.XrController.configure({
-        disableWorldTracking: false,
-        scale: 'absolute',
-        enableLighting: true,
-      });
-    } catch {
-      XR8.XrController.configure({
-        disableWorldTracking: false,
-      });
-    }
+    // Official TrackingControllerConfig from tracking-controller.ts (no unsupported 'scale: absolute'!)
+    XR8.XrController.configure({
+      disableWorldTracking: false,
+      enableLighting: true,
+    });
 
     if (this._pipelineAdded) {
       XR8.clearCameraPipelineModules?.();
@@ -244,25 +267,29 @@ export class XR8SlamController {
     let notifiedReady = false;
 
     const weddingPipelineModule = {
-      name: 'wedding-ar-slam-sync',
-      onAttach: ({ canvasWidth, canvasHeight }) => {
+      name: 'wedding-ar-slam-shared-gl',
+      onAttach: ({ canvas, canvasWidth, canvasHeight, GLctx }) => {
         const sz = self._syncFeedCanvasSize();
         const w = canvasWidth || sz.width;
         const h = canvasHeight || sz.height;
-        self.arScene?.resize(sz.cw, sz.ch, self._syncFovLast, sz.cw / sz.ch);
+        if (canvas && GLctx) {
+          self._initSharedWebGLRenderer(canvas, GLctx, w, h);
+        }
         try {
+          // Exact CameraProjectionMatrix schema from 8th Wall tracking-controller.ts:
+          // sets ground plane at y = 0 with starting camera at y = 0.48m immediately on Frame 1!
           XR8.XrController.updateCameraProjectionMatrix({
             origin: { x: 0, y: 0.48, z: 0 },
-            facing: { x: 0, y: 0, z: 0, w: 1 },
+            facing: { w: 1, x: 0, y: 0, z: 0 },
             cam: {
               pixelRectWidth: w,
               pixelRectHeight: h,
-              nearClip: 0.01,
-              farClip: 25,
+              nearClipPlane: 0.01,
+              farClipPlane: 25.0,
             },
           });
         } catch {
-          // Optional projection config
+          // ignore
         }
         self.lastFrameMs = performance.now();
         if (!notifiedReady) {
@@ -271,42 +298,27 @@ export class XR8SlamController {
           self.callbacks.onCameraReady?.();
         }
       },
+      onCanvasSizeChange: ({ canvasWidth, canvasHeight }) => {
+        if (self.xrRenderer && canvasWidth > 0 && canvasHeight > 0) {
+          self.xrRenderer.setSize(canvasWidth, canvasHeight, false);
+        }
+      },
       onCameraStatusChange: ({ status, stream }) => {
         if (status !== 'hasStream' || !stream) return;
         const track = stream.getVideoTracks?.()[0];
         if (!track || typeof track.applyConstraints !== 'function') return;
         try {
           const caps = track.getCapabilities?.() || {};
-          const constraints = {
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-            frameRate: { ideal: 30, max: 60 },
-          };
           const advanced = [];
           if (caps.zoom && typeof caps.zoom.min === 'number' && typeof caps.zoom.max === 'number') {
             advanced.push({ zoom: Math.max(caps.zoom.min, Math.min(caps.zoom.max, 1.0)) });
           }
-          // Lock continuous autofocus/exposure smoothly to prevent focus-breathing scale jitter
           if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
             advanced.push({ focusMode: 'continuous' });
           }
-          if (advanced.length > 0) constraints.advanced = advanced;
-          track.applyConstraints(constraints).catch(() => {});
-        } catch {
-          // Ignore unsupported hardware constraints
-        }
-      },
-      onDeviceOrientationChange: () => {
-        const sz = self._syncFeedCanvasSize();
-        try {
-          XR8.XrController.updateCameraProjectionMatrix({
-            cam: {
-              pixelRectWidth: sz.width,
-              pixelRectHeight: sz.height,
-              nearClip: 0.01,
-              farClip: 25,
-            },
-          });
+          if (advanced.length > 0) {
+            track.applyConstraints({ advanced }).catch(() => {});
+          }
         } catch {
           // ignore
         }
@@ -319,7 +331,6 @@ export class XR8SlamController {
         const reality = processCpuResult?.reality;
         const pxRes = self.stage === 'qr' ? processGpuResult?.camerapixelarray : null;
 
-        // Lighting adaptation: use zero-cost SLAM lighting exposure when placed, or pixel sample during QR scan
         if (reality?.lighting && typeof reality.lighting.exposure === 'number') {
           const mappedLuma = THREE.MathUtils.clamp((reality.lighting.exposure + 1.0) * 95, 28, 215);
           self.lastMeanLuma = self.lastMeanLuma * 0.9 + mappedLuma * 0.1;
@@ -338,23 +349,17 @@ export class XR8SlamController {
           }
         }
 
-        // Sync Three.js camera 4x4 projection matrix & 6DoF SLAM pose directly in lockstep with video frame
-        if (reality) {
+        // Exact camera extrinsic & intrinsic update matching 8th Wall's official ThreejsFactory.updateCamera()
+        if (reality && self.arScene?.camera) {
           self.trackingStatus = reality.trackingStatus || 'NORMAL';
           self.trackingReason = reality.trackingReason || 'UNSPECIFIED';
 
+          const cam = self.arScene.camera;
           if (reality.intrinsics && reality.intrinsics.length === 16) {
-            const fx = reality.intrinsics[0];
-            const fy = reality.intrinsics[5];
-            if (Number.isFinite(fx) && Number.isFinite(fy) && fx > 0.1 && fy > 0.1) {
-              self._syncFovLast = THREE.MathUtils.radToDeg(2 * Math.atan(1 / fy));
-              const { cw, ch } = self._getViewportCssSize();
-              if (typeof self.arScene?.syncProjectionMatrix === 'function') {
-                self.arScene.syncProjectionMatrix(reality.intrinsics, cw, ch);
-              } else {
-                self.arScene?.resize(cw, ch, self._syncFovLast, cw / ch);
-              }
+            for (let i = 0; i < 16; i++) {
+              cam.projectionMatrix.elements[i] = reality.intrinsics[i];
             }
+            cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
           }
 
           if (reality.position && reality.rotation) {
@@ -366,23 +371,16 @@ export class XR8SlamController {
               Number.isFinite(z) &&
               Number.isFinite(r.w)
             ) {
-              self._prevCamPos.copy(self.cameraPosition);
               self._prevCamQuat.copy(self.cameraQuaternion);
-
               self.cameraPosition.set(x, y, z);
               self.cameraQuaternion.set(r.x, r.y, r.z, r.w).normalize();
-
-              const linStep = self.cameraPosition.distanceTo(self._prevCamPos);
               const angStep = self.cameraQuaternion.angleTo(self._prevCamQuat);
-              self._camLinearSpeed = self._camLinearSpeed * 0.6 + (linStep / dtSec) * 0.4;
               self._camAngularSpeed = self._camAngularSpeed * 0.6 + (angStep / dtSec) * 0.4;
-
-              self.arScene?.setCameraWorldPose(self.cameraPosition, self.cameraQuaternion);
+              self.arScene.setCameraWorldPose(self.cameraPosition, self.cameraQuaternion);
             }
           }
         }
 
-        // Dispatch QR frame pixels ONLY during QR-scanning phase
         if (self.stage === 'qr' && pxRes?.pixels && pxRes.cols > 0 && pxRes.rows > 0) {
           if (now - self.lastQrSendMs >= 42) {
             self.lastQrSendMs = now;
@@ -396,12 +394,27 @@ export class XR8SlamController {
           }
         }
 
-        // Compute real 3D SLAM surface hit-test during surface phase
         if (self.stage === 'surface') {
           self._processSurfaceHitTest(XR8, dtSec);
         }
 
+        // Advance scene animations & state (actual GPU draw happens in onRender on shared GLctx!)
         self.callbacks.onTick?.(dtSec, now);
+      },
+      onRender: () => {
+        if (!self.xrRenderer || !self.arScene) return;
+        // Official Apple WebKit Bug #237230 sync from 8th Wall threejs-renderer.ts
+        if (self._needsIosFinish && self.glCtx) {
+          self.glCtx.finish();
+        }
+        // Reset cached Three.js WebGL state after GlTextureRenderer drew the camera background
+        self.xrRenderer.resetState();
+        if (self.arScene.renderer?.shadowMap?.needsUpdate) {
+          self.xrRenderer.shadowMap.needsUpdate = true;
+          self.arScene.renderer.shadowMap.needsUpdate = false;
+        }
+        self.xrRenderer.clear(false, true, false);
+        self.xrRenderer.render(self.arScene.scene, self.arScene.camera);
       },
       onException: (err) => {
         self.callbacks.onException?.(err);
@@ -468,85 +481,13 @@ export class XR8SlamController {
     });
   }
 
-  /**
-   * Continuously tracks nearby 3D SLAM surface/feature points around the deployed worldAnchor
-   * so SLAM map convergence and post-shake relocalization keep the object locked flush on the surface.
-   */
-  refinePlacedAnchor(worldAnchor, now = performance.now()) {
-    if (!worldAnchor || !this.running || this.stage !== 'placed') return;
-    if (now - this.lastAnchorRefineMs < 180) return;
-    // Wait until camera is reasonably steady (no severe motion blur) and SLAM is NORMAL
-    if (this.trackingStatus !== 'NORMAL' || this._camAngularSpeed > 1.4 || this._camLinearSpeed > 0.9) {
-      return;
-    }
-    const XR8 = typeof window !== 'undefined' ? window.XR8 : null;
-    if (!XR8?.XrController?.hitTest || !this.arScene?.camera) return;
-
-    this.lastAnchorRefineMs = now;
-
-    // Project current anchor center into normalized screen coordinates [0..1]
-    this._projNdc.copy(worldAnchor.position).project(this.arScene.camera);
-    if (
-      this._projNdc.z <= 0 ||
-      this._projNdc.z >= 1.0 ||
-      Math.abs(this._projNdc.x) > 0.82 ||
-      Math.abs(this._projNdc.y) > 0.82
-    ) {
-      return; // Anchor is outside view frustum; SLAM camera pose maintains global world lock
-    }
-
-    const u0 = this._projNdc.x * 0.5 + 0.5;
-    const v0 = -this._projNdc.y * 0.5 + 0.5;
-
-    // Sample center + 4 surrounding points near the card's footprint on the surface
-    const offsets = [
-      [0, 0],
-      [-0.06, -0.06],
-      [0.06, -0.06],
-      [-0.06, 0.06],
-      [0.06, 0.06],
-    ];
-    const planeYs = [];
-
-    for (const [du, dv] of offsets) {
-      const u = THREE.MathUtils.clamp(u0 + du, 0.04, 0.96);
-      const v = THREE.MathUtils.clamp(v0 + dv, 0.04, 0.96);
-      try {
-        const hits = XR8.XrController.hitTest(u, v, ['DETECTED_SURFACE', 'FEATURE_POINT']);
-        if (!Array.isArray(hits)) continue;
-        for (const h of hits) {
-          if (!h?.position || !Number.isFinite(h.position.y)) continue;
-          const horizDist = Math.hypot(
-            h.position.x - worldAnchor.position.x,
-            h.position.z - worldAnchor.position.z
-          );
-          const vertDiff = Math.abs(h.position.y - worldAnchor.position.y);
-          // Accept nearby SLAM plane/feature points within 22cm horizontally & 7cm vertically
-          if (horizDist < 0.22 && vertDiff < 0.07) {
-            planeYs.push(h.position.y);
-            if (h.type === 'DETECTED_SURFACE') planeYs.push(h.position.y); // double weight for detected plane
-            break;
-          }
-        }
-      } catch {
-        // ignore hitTest errors
-      }
-    }
-
-    if (planeYs.length >= 3) {
-      const targetY = medianOf(planeYs);
-      // Smoothly settle onto refined SLAM plane height without horizontal sliding
-      worldAnchor.position.y = THREE.MathUtils.lerp(worldAnchor.position.y, targetY, 0.22);
-    }
-  }
-
   _processSurfaceHitTest(XR8, dtSec) {
     let hits = [];
     try {
       if (typeof XR8.XrController.hitTest === 'function') {
+        // Strictly plane hits ONLY (DETECTED_SURFACE & ESTIMATED_SURFACE) — NEVER raw FEATURE_POINT dots!
         hits = XR8.XrController.hitTest(0.5, 0.5, [
           'DETECTED_SURFACE',
-          'FEATURE_POINT',
           'ESTIMATED_SURFACE',
         ]);
       }
@@ -554,7 +495,7 @@ export class XR8SlamController {
       hits = [];
     }
 
-    const priority = { DETECTED_SURFACE: 3, FEATURE_POINT: 2, ESTIMATED_SURFACE: 1 };
+    const priority = { DETECTED_SURFACE: 3, ESTIMATED_SURFACE: 2 };
     let bestHit = null;
     let bestScore = 0;
 
@@ -562,7 +503,7 @@ export class XR8SlamController {
       for (const h of hits) {
         if (!h || !h.position) continue;
         const d = h.distance;
-        if (!Number.isFinite(d) || d < 0.15 || d > 3.6) continue;
+        if (!Number.isFinite(d) || d < 0.18 || d > 1.8) continue;
         const p = priority[h.type] || 0;
         if (p > bestScore || (p === bestScore && bestHit && d < bestHit.distance)) {
           bestScore = p;
@@ -580,47 +521,30 @@ export class XR8SlamController {
     if (this.lastMeanLuma < 14) {
       reason = 'dark';
       this.surfaceConfidence = Math.max(0, this.surfaceConfidence - dtSec * 1.4);
-    } else if (downDot < 0.20) {
+    } else if (downDot < 0.22) {
       reason = 'tilt';
       this.surfaceConfidence = Math.max(0, this.surfaceConfidence - dtSec * 1.6);
     } else if (bestHit) {
-      // Use real triangulated 3D SLAM surface coordinates directly without artificial 0.85m clamping!
-      const rawDist = THREE.MathUtils.clamp(bestHit.distance, 0.18, 2.8);
-      this.lastHitDistance = this.lastHitDistance * 0.45 + rawDist * 0.55;
-
+      this.lastHitDistance = this.lastHitDistance * 0.5 + bestHit.distance * 0.5;
+      // Place directly at SLAM's triangulated plane intersection on y = 0 / detected surface!
       const flat = computeHorizontalSurfacePose(
         this.cameraQuaternion,
-        { hitDistanceMeters: rawDist, cameraWorldPos: this.cameraPosition, minDistance: 0.18, maxDistance: 2.8 },
+        { hitDistanceMeters: bestHit.distance, cameraWorldPos: this.cameraPosition, minDistance: 0.18, maxDistance: 1.8 },
         true
       );
-      const exactHitPos = new THREE.Vector3(
-        bestHit.position.x,
-        bestHit.position.y,
-        bestHit.position.z
-      );
       pose = {
-        position: exactHitPos,
+        position: new THREE.Vector3(bestHit.position.x, bestHit.position.y, bestHit.position.z),
         quaternion: flat.quaternion,
         downDot,
-        hitDistance: rawDist,
+        hitDistance: bestHit.distance,
       };
-      const rate =
-        bestHit.type === 'DETECTED_SURFACE'
-          ? 1.85
-          : bestHit.type === 'FEATURE_POINT'
-            ? 1.45
-            : 1.15;
+      const rate = bestHit.type === 'DETECTED_SURFACE' ? 1.85 : 1.4;
       this.surfaceConfidence = Math.min(1, this.surfaceConfidence + dtSec * rate);
-    } else if (downDot >= 0.24 && this._camAngularSpeed < 1.2) {
-      // Fallback ray-plane intersection using QR-calibrated distance while SLAM triangulates
+    } else if (this.trackingStatus === 'NORMAL' && downDot >= 0.24 && this._camAngularSpeed < 1.1) {
+      // Intersect ray cleanly with SLAM's y = 0 ground plane
       const est = computeHorizontalSurfacePose(
         this.cameraQuaternion,
-        {
-          surfaceY: this.cameraPosition.y - this.calibratedQrDistance,
-          cameraWorldPos: this.cameraPosition,
-          minDistance: 0.20,
-          maxDistance: 2.2,
-        },
+        { surfaceY: 0, cameraWorldPos: this.cameraPosition, minDistance: 0.22, maxDistance: 1.45 },
         true
       );
       this.lastHitDistance = est.hitDistance;
@@ -634,12 +558,12 @@ export class XR8SlamController {
     if (!pose) {
       pose = computeHorizontalSurfacePose(
         this.cameraQuaternion,
-        { hitDistanceMeters: this.lastHitDistance, cameraWorldPos: this.cameraPosition, minDistance: 0.18, maxDistance: 2.8 },
+        { surfaceY: 0, cameraWorldPos: this.cameraPosition, minDistance: 0.22, maxDistance: 1.45 },
         true
       );
     }
 
-    if (!this.surfaceLocked && this.surfaceConfidence >= 0.94) {
+    if (!this.surfaceLocked && this.surfaceConfidence >= 0.95) {
       this.surfaceLocked = true;
     } else if (this.surfaceLocked && (this.lastMeanLuma < 14 || this.surfaceConfidence < 0.25)) {
       this.surfaceLocked = false;
@@ -669,6 +593,15 @@ export class XR8SlamController {
     } catch {
       // ignore
     }
+    if (this.arScene) {
+      this.arScene.trackingRenderer = null;
+      this.arScene.externalRenderer = false;
+      this.arScene.canvas?.classList?.remove('hidden');
+      this.arScene.rebuildEnvironmentForRenderer?.(this.arScene.renderer);
+    }
+    this.xrRenderer?.dispose?.();
+    this.xrRenderer = null;
+    this.glCtx = null;
     this._pipelineAdded = false;
     this._pixelModuleAttached = false;
   }

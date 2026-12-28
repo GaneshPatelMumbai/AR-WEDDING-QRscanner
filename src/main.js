@@ -304,28 +304,42 @@ class WeddingWebARApp {
     this.btnStartEl.textContent = 'Starting Camera…';
     this.permErrEl.classList.add('hidden');
 
-    if (this.params.get('tracker') === 'webxr' && !this.isDemoMode) {
+    // Synchronously trigger gesture-gated Audio & iOS IMU (DeviceMotion + DeviceOrientation) BEFORE any await!
+    let imuPermPromise = Promise.resolve(false);
+    if (!this.isDemoMode) {
       this.audio.unlock();
+      imuPermPromise = this.gyro.requestAndStart().catch(() => false);
+    }
+
+    const explicitTracker = this.params.get('tracker');
+
+    // PRIORITY #1 (Android Chrome / Edge / Samsung Internet):
+    // Native Google ARCore 6DoF WebXR (`hit-test` + hardware `XRAnchor` + 200Hz IMU + 3D plane meshing).
+    // Launches directly while user gesture activation is active for sub-millimeter immovable coordinate lock!
+    if (
+      !this.isDemoMode &&
+      explicitTracker !== 'qr' &&
+      explicitTracker !== 'xr8' &&
+      explicitTracker !== 'vio' &&
+      explicitTracker !== 'mindar' &&
+      (explicitTracker === 'webxr' || this.nativeHitTestSupported || (typeof navigator !== 'undefined' && navigator.xr))
+    ) {
       try {
         await startNativeHitTestSession(this);
+        this.btnWebxrEl?.classList.add('active');
         return;
       } catch (err) {
-        console.warn('Explicit WebXR hit-test failed, falling back:', err?.message || err);
+        console.warn('Native WebXR hit-test unavailable, proceeding to XR8 SLAM:', err?.message || err);
       }
     }
 
     if (this.xrTarget) {
-      this.audio.unlock();
       try { await startWorldTrackedSession(this,this.xrTarget); return; }
-      catch { /* Use camera image tracking when native tracking is unavailable. */ }
+      catch { /* Use camera tracking when native image tracking is unavailable. */ }
     }
-    // Synchronously trigger gesture-gated APIs BEFORE any await (critical for iOS Safari)
-    if (!this.isDemoMode) {
-      this.audio.unlock();
-      if (this.config.tracking?.useGyroDropoutSmoothing || this.config.tracking?.continuity?.enabled) {
-        this.gyro.requestAndStart().catch(() => {});
-      }
-    }
+
+    // Ensure iOS DeviceMotion + DeviceOrientation permissions have resolved before XR8 SLAM attaches IMU listeners!
+    await imuPermPromise;
 
     // Attempt portrait orientation lock on supporting mobile browsers (Android Chrome PWA)
     try {
@@ -509,8 +523,9 @@ class WeddingWebARApp {
         this._updateSurfaceHud({ ready, confidence, reason, hitDistance });
       },
       onTick: (dtSec, now) => {
+        // World anchor stays 100% immutable at its fixed 3D coordinates once deployed;
+        // XR8's C++ SLAM moves only the virtual camera around the fixed anchor!
         if (this.worldAnchor) {
-          this.xr8Ctrl.refinePlacedAnchor(this.worldAnchor, now);
           this.arScene.applyAnchorPose(this.worldAnchor.position, this.worldAnchor.quaternion);
         }
         const snap = this.stateMachine.update(

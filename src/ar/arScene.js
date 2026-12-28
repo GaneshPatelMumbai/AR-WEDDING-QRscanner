@@ -187,7 +187,7 @@ export class WeddingARScene {
     this._lastCoupleOpacity = 1;
   }
 
-  _buildNaturalEnvironment() {
+  _buildNaturalEnvironment(targetRenderer = this.renderer) {
     try {
       const c = document.createElement('canvas');
       c.width = 128;
@@ -213,7 +213,8 @@ export class WeddingARScene {
       envTex.mapping = THREE.EquirectangularReflectionMapping;
       envTex.colorSpace = THREE.SRGBColorSpace;
 
-      const pmrem = new THREE.PMREMGenerator(this.renderer);
+      this._envRT?.dispose?.();
+      const pmrem = new THREE.PMREMGenerator(targetRenderer);
       this._envRT = pmrem.fromEquirectangular(envTex);
       this.scene.environment = this._envRT.texture;
       if ('environmentIntensity' in this.scene) {
@@ -224,6 +225,11 @@ export class WeddingARScene {
     } catch {
       this._envRT = null;
     }
+  }
+
+  rebuildEnvironmentForRenderer(targetRenderer) {
+    if (!targetRenderer) return;
+    this._buildNaturalEnvironment(targetRenderer);
   }
 
   _setupContactShadow() {
@@ -569,7 +575,7 @@ export class WeddingARScene {
       this.dirLight.shadow.camera.far = Math.max(2.4, shadowScale * 1.5);
       this.dirLight.shadow.camera.updateProjectionMatrix();
     }
-    this.renderer.shadowMap.needsUpdate = true;
+    (this.trackingRenderer || this.renderer).shadowMap.needsUpdate = true;
   }
 
   setPinchScale(scale) {
@@ -605,12 +611,15 @@ export class WeddingARScene {
   applyAnchorPose(position, quaternion) {
     this.qrAnchorGroup.position.copy(position);
     this.qrAnchorGroup.quaternion.copy(quaternion);
+    this.syncLightToAnchor(position, quaternion);
+  }
 
-    // Keep shadow directional light casting diagonal realistic shadow onto the physical surface
-    const lightDistScale = Math.max(1.0, (this.baseModelScale * this.pinchScale) * 0.55);
-    const lightOffset = new THREE.Vector3(0.18, 0.22, 0.36)
-      .multiplyScalar(lightDistScale)
-      .applyQuaternion(quaternion);
+  syncLightToAnchor(position, quaternion = null) {
+    const lightDistScale = Math.max(1.0, this.baseModelScale * this.pinchScale * 0.55);
+    const lightOffset = new THREE.Vector3(0.18, 0.22, 0.36).multiplyScalar(lightDistScale);
+    if (quaternion) {
+      lightOffset.applyQuaternion(quaternion);
+    }
     this.dirLight.position.copy(position).add(lightOffset);
     this.dirLight.target.position.copy(position);
     this.dirLight.target.updateMatrixWorld();
@@ -628,7 +637,7 @@ export class WeddingARScene {
       if (this._lowPerfFrames > 32 && this.currentDpr > minDpr) {
         this.currentDpr = Math.max(minDpr, Math.round((this.currentDpr - 0.25) * 100) / 100);
         this._shadowEveryNFrames = 4;
-        if (!activeRenderer.xr?.isPresenting) {
+        if (!activeRenderer.xr?.isPresenting && !this.externalRenderer) {
           activeRenderer.setPixelRatio(this.currentDpr);
           activeRenderer.setSize(this._lastViewportW, this._lastViewportH, false);
         }
@@ -640,7 +649,7 @@ export class WeddingARScene {
       if (this._highPerfFrames > 95) {
         this.currentDpr = Math.min(this.maxDpr, Math.round((this.currentDpr + 0.25) * 100) / 100);
         this._shadowEveryNFrames = this._smallDevice ? 3 : 2;
-        if (!activeRenderer.xr?.isPresenting) {
+        if (!activeRenderer.xr?.isPresenting && !this.externalRenderer) {
           activeRenderer.setPixelRatio(this.currentDpr);
           activeRenderer.setSize(this._lastViewportW, this._lastViewportH, false);
         }
@@ -842,7 +851,7 @@ export class WeddingARScene {
 
     this._shadowFrameIdx = (this._shadowFrameIdx + 1) % this._shadowEveryNFrames;
     if (this._shadowFrameIdx === 0) {
-      this.renderer.shadowMap.needsUpdate = true;
+      (this.trackingRenderer || this.renderer).shadowMap.needsUpdate = true;
     }
 
     if (!this.externalRenderer) this.renderer.render(this.scene, this.camera);
@@ -852,7 +861,7 @@ export class WeddingARScene {
     this.qrAnchorGroup.visible = false;
     this._shadowFrameIdx = (this._shadowFrameIdx + 1) % this._shadowEveryNFrames;
     if (this._shadowFrameIdx === 0) {
-      this.renderer.shadowMap.needsUpdate = true;
+      (this.trackingRenderer || this.renderer).shadowMap.needsUpdate = true;
     }
 
     if (!this.externalRenderer) this.renderer.render(this.scene, this.camera);

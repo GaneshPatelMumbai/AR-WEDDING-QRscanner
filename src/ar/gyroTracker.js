@@ -64,19 +64,24 @@ export class WorldOrientationTracker {
     };
 
     try {
+      const permPromises = [];
       if (typeof DeviceOrientationEvent.requestPermission === 'function') {
-        return DeviceOrientationEvent.requestPermission()
-          .then((res) => {
-            if (res === 'granted') {
-              return startListening();
-            }
-            this.permissionDenied = true;
-            return false;
-          })
-          .catch(() => {
-            this.permissionDenied = true;
-            return false;
-          });
+        permPromises.push(DeviceOrientationEvent.requestPermission().catch(() => 'denied'));
+      }
+      if (
+        typeof DeviceMotionEvent !== 'undefined' &&
+        typeof DeviceMotionEvent.requestPermission === 'function'
+      ) {
+        permPromises.push(DeviceMotionEvent.requestPermission().catch(() => 'denied'));
+      }
+      if (permPromises.length > 0) {
+        return Promise.all(permPromises).then((results) => {
+          if (results.some((r) => r === 'granted')) {
+            return startListening();
+          }
+          this.permissionDenied = true;
+          return false;
+        });
       }
       return Promise.resolve(startListening());
     } catch {
@@ -212,12 +217,9 @@ export class WorldOrientationTracker {
 
     let adaptiveAlpha;
     if (this._shakeScore > 0.35) {
-      // During real phone shaking, camera video moves at 100% physical speed:
-      // suppress micro-noise (<0.3 deg) while keeping fast 1:1 phase lock on real rotation so the 3D model never lags/swims!
-      adaptiveAlpha =
-        stepAngle < 0.005
-          ? 0.14
-          : THREE.MathUtils.clamp(0.68 + stepAngle * 3.5, 0.68, 0.96);
+      // During oscillatory linear wrist shaking, DeviceOrientation accelerometer gravity is corrupted by +-1.5g spikes:
+      // strongly damp accelerometer tilt thrashing so the model stays pinned instead of whipping across the screen!
+      adaptiveAlpha = THREE.MathUtils.clamp(0.08 + stepAngle * 1.8, 0.07, 0.19);
     } else if (stepAngle < 0.0022 && this._angSpeedRadSec < 0.14) {
       // Lock micro MEMS sensor noise down when holding phone dead still
       adaptiveAlpha = 0.012;
