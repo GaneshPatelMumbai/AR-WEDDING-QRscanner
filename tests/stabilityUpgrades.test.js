@@ -3,7 +3,14 @@ import * as THREE from 'three';
 import { XR8SlamController } from '../src/ar/xr8SlamController.js';
 import { VisualMotionTracker } from '../src/ar/visualMotionTracker.js';
 import { WorldOrientationTracker } from '../src/ar/gyroTracker.js';
-import { startNativeHitTestSession } from '../src/ar/worldTrackedSession.js';
+import {
+  buildSlopeAlignedFacingMatrix,
+  startNativeHitTestSession,
+} from '../src/ar/worldTrackedSession.js';
+import {
+  SurfaceDetector,
+  computeHorizontalSurfacePose,
+} from '../src/ar/surfaceDetector.js';
 
 function renderSyntheticLumaScene(camPos, camQuat, w = 90, h = 160, fovDeg = 62) {
   const buf = new Uint8Array(w * h);
@@ -190,6 +197,131 @@ describe('World-Mapping Stability & Immutable Coordinate Lock', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('locks onto transparent/specular glass sheets without false edge or uneven rejections', () => {
+    const det = new SurfaceDetector();
+    const w = 64;
+    const mkGlassFrame = (glareShift = 0) => {
+      const buf = new Uint8Array(w * w);
+      for (let y = 0; y < w; y++) {
+        for (let x = 0; x < w; x++) {
+          // Smooth low-contrast glass sheet over dim room (~52 luma) + bright window specular highlight in top-left quadrant
+          let v = 52 + Math.sin(x * 0.08) * 1.5;
+          const gx = x - (16 + glareShift);
+          const gy = y - 16;
+          if (gx * gx + gy * gy < 95) {
+            v = 235;
+          }
+          buf[y * w + x] = Math.round(v);
+        }
+      }
+      return buf;
+    };
+
+    const qShallow = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.18, 0, 0, 'YXZ'));
+    let res = null;
+    for (let i = 0; i < 11; i++) {
+      res = det.analyzeLumaBuffer(
+        mkGlassFrame(i % 2),
+        { cameraWorldQuat: qShallow, hasGyro: true, downDot: 0.16 },
+        65
+      );
+    }
+    expect(res.ready).toBe(true);
+    expect(res.reason).toBe('ready');
+  });
+
+  it('locks onto high-contrast cracked surfaces without aperture-slip or false edge rejection', () => {
+    const det = new SurfaceDetector();
+    const w = 64;
+    const mkCrackedFrame = (dx = 0, dy = 0) => {
+      const buf = new Uint8Array(w * w);
+      for (let y = 0; y < w; y++) {
+        for (let x = 0; x < w; x++) {
+          const sx = x - dx;
+          const sy = y - dy;
+          // Natural stone slab (~172 luma) cut by sharp dark branching cracks (~24 luma)
+          let v = 172 + Math.sin(sx * 0.35) * Math.cos(sy * 0.39) * 8;
+          if (Math.abs(sx - 22 - sy * 0.25) < 1.4 || Math.abs(sy - 38 + sx * 0.18) < 1.3) {
+            v = 24;
+          }
+          buf[y * w + x] = Math.max(0, Math.min(255, Math.round(v)));
+        }
+      }
+      return buf;
+    };
+
+    const qDown = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.65, 0, 0, 'YXZ'));
+    let res = null;
+    for (let i = 0; i < 10; i++) {
+      res = det.analyzeLumaBuffer(
+        mkCrackedFrame(i % 2, 0),
+        { cameraWorldQuat: qDown, hasGyro: true, downDot: 0.6 },
+        65
+      );
+    }
+    expect(res.ready).toBe(true);
+    expect(res.reason).toBe('ready');
+  });
+
+  it('locks onto sloped/inclined surfaces with affine foreshortening and aligns book normal flush to the slope', () => {
+    const det = new SurfaceDetector();
+    const w = 64;
+    // Continuous 30-deg sloped plane: smooth linear velocity gradient across rows (unlike a 2-depth step cliff!)
+    const mkSlopedFrame = (step = 0) => {
+      const buf = new Uint8Array(w * w);
+      for (let y = 0; y < w; y++) {
+        const linearSlopeShift = step * (1.0 + (y - 32) * 0.06);
+        for (let x = 0; x < w; x++) {
+          const sx = x - linearSlopeShift;
+          const v = 135 + 50 * Math.sin(sx * 0.42) * Math.cos(y * 0.42);
+          buf[y * w + x] = Math.max(0, Math.min(255, Math.round(v)));
+        }
+      }
+      return buf;
+    };
+
+    const qSlopeAim = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.08, 0, 0, 'YXZ'));
+    let res = det.analyzeLumaBuffer(
+      mkSlopedFrame(0),
+      { cameraWorldQuat: qSlopeAim, hasGyro: true, downDot: 0.08 },
+      65
+    );
+    res = det.analyzeLumaBuffer(
+      mkSlopedFrame(1),
+      { cameraWorldQuat: qSlopeAim, hasGyro: true, downDot: 0.08 },
+      65
+    );
+    expect(res.reason).not.toBe('uneven');
+    expect(res.reason).not.toBe('tilt');
+    expect(res.planarDispersion).toBeLessThan(1.5);
+
+    for (let i = 0; i < 10; i++) {
+      res = det.analyzeLumaBuffer(
+        mkSlopedFrame(1),
+        { cameraWorldQuat: qSlopeAim, hasGyro: true, downDot: 0.08 },
+        65
+      );
+    }
+    expect(res.ready).toBe(true);
+
+    // Verify 30-deg sloped normal tilts BOTH WebXR placement matrix and VIO surface pose flush onto the slope!
+    const slopeNormal = new THREE.Vector3(0, Math.cos(Math.PI / 6), Math.sin(Math.PI / 6)).normalize();
+    const hitPos = new THREE.Vector3(0, -0.2, -0.55);
+    const viewerPos = new THREE.Vector3(0, 0, 0);
+
+    const xrMat = buildSlopeAlignedFacingMatrix(hitPos, viewerPos, slopeNormal);
+    const xrUpAxis = new THREE.Vector3(xrMat.elements[4], xrMat.elements[5], xrMat.elements[6]);
+    expect(xrUpAxis.angleTo(slopeNormal)).toBeLessThan(1e-4);
+
+    const vioPose = computeHorizontalSurfacePose(
+      qSlopeAim,
+      { hitDistanceMeters: 0.5, surfaceNormal: slopeNormal },
+      true
+    );
+    const bookNormalWorld = new THREE.Vector3(0, 0, 1).applyQuaternion(vioPose.quaternion);
+    expect(bookNormalWorld.angleTo(slopeNormal)).toBeLessThan(1e-4);
   });
 
   it('creates WebXR hardware XRAnchor strictly INSIDE the active XRFrame and locks world coordinates across shakes', async () => {

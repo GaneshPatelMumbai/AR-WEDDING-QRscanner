@@ -989,13 +989,13 @@ class WeddingWebARApp {
         : '';
 
     const msgMap = {
-      dark: 'More light needed to detect flat surface',
-      tilt: 'Tilt phone down toward any flat surface',
-      edge: 'Center square away from table edges',
-      moving: 'Move slowly over flat surface…',
-      uneven: 'Aim directly over a flat, uncluttered surface',
-      scanning: `Detecting flat surface${distTag}…`,
-      ready: `Flat surface locked${distTag}!`,
+      dark: 'More light needed to detect surface',
+      tilt: 'Aim camera forward or down toward a surface',
+      edge: 'Move square slightly away from drop-off edge',
+      moving: 'Hold steady a moment to lock surface…',
+      uneven: 'Center square on a flat, glass, cracked, or sloped surface',
+      scanning: `Detecting surface${distTag}…`,
+      ready: `Surface locked${distTag}!`,
     };
     this.surfaceInstructionEl.textContent = msgMap[surf.reason] || msgMap.scanning;
     this.surfaceHudCardEl?.classList.toggle('locked', surf.ready);
@@ -1071,9 +1071,12 @@ class WeddingWebARApp {
       downDot: prelimPose.downDot,
       hasGyro: this.gyro.hasReading,
       cameraWorldPos: camPos,
+      cameraWorldQuat: this._camWorldQuat,
       scaleFactor: surf.scaleFactor ?? 1.0,
       vioScaleFactor: vioRes?.scaleRatio ?? 1.0,
       meanShiftPx: surf.meanShiftPx ?? 0,
+      slopeShearX: surf.slopeShearX ?? 0,
+      slopeShearY: surf.slopeShearY ?? 0,
       focalPx,
       linearSpeedMps: linEst.valid ? linEst.speedMps : 0,
       reason: surf.reason,
@@ -1086,6 +1089,7 @@ class WeddingWebARApp {
         surfaceY: planeEst.surfaceY,
         cameraWorldPos: camPos,
         hitDistanceMeters: planeEst.hitDistance,
+        surfaceNormal: planeEst.surfaceNormal,
       },
       this.gyro.hasReading
     );

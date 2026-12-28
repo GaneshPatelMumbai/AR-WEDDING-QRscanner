@@ -259,7 +259,7 @@ await publishBranch({
   sourceDir: rootDir,
   ignoreNames: new Set(['.git', 'node_modules', 'dist', 'test-results', '.gh-pages-deploy']),
   commitMessage:
-    'Upgrade WebAR 6DoF world-mapping stability, shake lock, continuous SLAM/keyframe tracking & zero-lag GPU performance',
+    'Add glass sheet, cracked surface & 3D sloped-plane detection across WebXR, XR8 SLAM & VIO',
 });
 
 await publishBranch({
@@ -268,7 +268,7 @@ await publishBranch({
   sourceDir: distDir,
   ignoreNames: new Set(['.git']),
   extraFiles: [{ rel: '.nojekyll', contentBuffer: Buffer.alloc(0) }],
-  commitMessage: 'Deploy shake-proof world-mapped & GPU-optimized WebAR wedding invitation',
+  commitMessage: 'Deploy glass, cracked & sloped surface detection + immutable 6DoF world lock',
 });
 
 // Enable or update GitHub Pages serving from gh-pages root
